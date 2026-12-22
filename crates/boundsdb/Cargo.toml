@@ -1,0 +1,16 @@
+[package]
+name = "boundsdb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+fault-injection = ["boundsdb-store/fault-injection"]
+
+[dependencies]
+boundsdb-store = { path = "../store" }
+boundsdb-types = { path = "../types" }

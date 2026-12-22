@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*"]
+exclude = ["reference", "deploy", "fixtures", "research"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+# The public fields of Error are fixed, so it cannot be boxed or shrunk.
+result_large_err = "allow"
+
+[profile.release]
+overflow-checks = true
+codegen-units = 1
+strip = "symbols"
