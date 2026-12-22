@@ -1,0 +1,4 @@
+# Planted engines for the audit test. Local stubs only; nothing here ships.
+[workspace]
+resolver = "3"
+members = ["direct", "transitive", "subprocess", "build-script", "unreached"]

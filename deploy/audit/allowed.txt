@@ -1,0 +1,35 @@
+# Exact allowlist: an entry that the build no longer has is as much a failure as
+# one that is missing. `[root]` starts a shipped root; `name directory` is one
+# package it may contain. No build script is allowed.
+[boundsdb-cli]
+boundsdb-cli apps/cli
+boundsdb crates/boundsdb
+boundsdb-binder crates/binder
+boundsdb-catalog crates/catalog
+boundsdb-runtime crates/runtime
+boundsdb-store crates/store
+boundsdb-syntax crates/syntax
+boundsdb-txn crates/txn
+boundsdb-types crates/types
+boundsdb-wal crates/wal
+
+[boundsdb]
+boundsdb crates/boundsdb
+boundsdb-binder crates/binder
+boundsdb-catalog crates/catalog
+boundsdb-runtime crates/runtime
+boundsdb-store crates/store
+boundsdb-syntax crates/syntax
+boundsdb-txn crates/txn
+boundsdb-types crates/types
+boundsdb-wal crates/wal
+
+# `foreign file name`: a foreign declaration or `extern fn` that file may hold.
+# `Command` is a reserved name: the scan reports it wherever it stands.
+foreign apps/cli/src/interrupt.rs signal
+foreign apps/cli/src/interrupt.rs _exit
+foreign apps/cli/src/interrupt.rs stop
+
+# `path file`: a file outside the database directory that the journey may name.
+path /proc/self/maps
+path /proc/self/exe
