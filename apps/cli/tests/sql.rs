@@ -1,0 +1,333 @@
+use std::fs;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new(name: &str) -> Temp {
+        let path = std::env::temp_dir().join(format!("boundsdb-sql-{name}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Temp(path)
+    }
+
+    fn store(&self) -> String {
+        let db = self.0.join("db").to_str().unwrap().to_owned();
+        assert_eq!(run(&["init", &db], &[]).status.code(), Some(0));
+        db
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Makes a debug build treat piped input as a terminal session.
+const TERMINAL: &[(&str, &str)] = &[("BOUNDSDB_TEST_TERMINAL", "1")];
+
+fn spawn(args: &[&str], env: &[(&str, &str)]) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_boundsdb"))
+        .args(args)
+        .envs(env.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// Runs the tool and streams `input` to it in the given pieces.
+fn run(args: &[&str], input: &[&str]) -> Output {
+    let mut child = spawn(args, &[]);
+    let mut stdin = child.stdin.take().unwrap();
+    for piece in input {
+        // A tool that stopped at an error no longer reads.
+        let _ = stdin
+            .write_all(piece.as_bytes())
+            .and_then(|()| stdin.flush());
+    }
+    drop(stdin);
+    child.wait_with_output().unwrap()
+}
+
+fn last_line(db: &str, sql: &str) -> String {
+    let out = run(&["sql", db, "-c", sql], &[]);
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert_eq!((out.status.code(), err.as_str()), (Some(0), ""), "{sql}");
+    let out = String::from_utf8(out.stdout).unwrap();
+    out.lines().last().unwrap().to_owned()
+}
+
+#[test]
+fn script_error_names_statement_and_row() {
+    let script = "CREATE TABLE t (a BIGINT PRIMARY KEY, b SMALLINT NOT NULL);\n\
+                  BEGIN;\n\
+                  INSERT INTO t VALUES (1, 1),\n  (2, 2), (1, 3);\n\
+                  COMMIT;\n";
+    let start = script.find("(1, 3)").unwrap();
+    let span = format!(
+        r#""statement":3,"span":{{"start":"{start}","end":"{}","line":"4","column":"11"}},"row":"3","details":{{"table":"t","columns":"a","#,
+        start + "(1, 3)".len()
+    );
+    let (head, tail) = script.split_at(start + 3);
+    for streamed in [false, true] {
+        let temp = Temp::new(&format!("script-{streamed}"));
+        let db = temp.store();
+        let out = match streamed {
+            false => run(&["sql", &db, "-c", script], &[]),
+            // Cut inside the offending row.
+            true => run(&["sql", &db], &[head, tail]),
+        };
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(2), "{err}");
+        assert!(err.contains(r#""code":"CONSTRAINT_VIOLATION""#), "{err}");
+        assert!(err.contains(&span), "{err}\nexpected {span}");
+        // The table of statement 1 stays, without a row of the load.
+        assert_eq!(
+            last_line(&db, "SELECT a FROM t"),
+            r#"{"schema":"boundsdb.sql/1","statement":1,"kind":"rows","revision":"1","uncommitted":false,"columns":[{"name":"a","type":"BIGINT"}],"rows":[]}"#
+        );
+    }
+}
+
+#[test]
+fn rows_keep_their_line_format() {
+    let temp = Temp::new("rows");
+    let db = temp.store();
+    let setup = "CREATE TABLE t (a BIGINT, \"q\"\"q\" TEXT, f BOOLEAN);\n\
+                 INSERT INTO t VALUES (1, 'x\"y\\', TRUE), (2, NULL, FALSE);";
+    last_line(&db, setup);
+    assert_eq!(
+        last_line(&db, "SELECT a, \"q\"\"q\", f FROM t ORDER BY a"),
+        r#"{"schema":"boundsdb.sql/1","statement":1,"kind":"rows","revision":"2","uncommitted":false,"columns":[{"name":"a","type":"BIGINT"},{"name":"q\"q","type":"TEXT"},{"name":"f","type":"BOOLEAN"}],"rows":[["1","x\"y\\",true],["2",null,false]]}"#
+    );
+}
+
+/// Runs a script as a terminal session does, and returns the statement and code
+/// of every error, and the output lines.
+fn terminal(db: &str, script: &str) -> (Vec<(u64, String)>, Vec<String>) {
+    let mut child = spawn(&["sql", db], TERMINAL);
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{script}");
+    let field = |line: &str, start: &str, end: char| {
+        let from = line.find(start).unwrap() + start.len();
+        line[from..].split(end).next().unwrap().to_owned()
+    };
+    let errors = String::from_utf8(out.stderr).unwrap();
+    let errors = errors.lines().map(|line| {
+        // The end of the input belongs to no statement: zero.
+        let statement = match line.contains("\"statement\":") {
+            true => field(line, "\"statement\":", ',').replace('}', ""),
+            false => "0".to_owned(),
+        };
+        (statement.parse().unwrap(), field(line, "\"code\":\"", '"'))
+    });
+    let out = String::from_utf8(out.stdout).unwrap();
+    (errors.collect(), out.lines().map(str::to_owned).collect())
+}
+
+fn codes(codes: &[(u64, &str)]) -> Vec<(u64, String)> {
+    let codes = codes.iter();
+    codes.map(|&(at, code)| (at, code.to_owned())).collect()
+}
+
+fn read_line(statement: u64, revision: u64, values: &[u64]) -> String {
+    let rows: Vec<_> = values.iter().map(|v| format!("[\"{v}\"]")).collect();
+    format!(
+        r#"{{"schema":"boundsdb.sql/1","statement":{statement},"kind":"rows","revision":"{revision}","uncommitted":false,"columns":[{{"name":"a","type":"BIGINT"}}],"rows":[{}]}}"#,
+        rows.join(",")
+    )
+}
+
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the terminal flag of a debug build"
+)]
+fn refused_begin_in_terminal_runs_nothing() {
+    let temp = Temp::new("terminal");
+    let db = temp.store();
+    let retry = "BEGIN TRANSACTION ID '0123456789abcdef0123456789abcdef';\n\
+                 INSERT INTO t VALUES (1);\nCOMMIT;\n";
+    last_line(&db, "CREATE TABLE t (a BIGINT)");
+    last_line(&db, retry);
+
+    // A pasted retry from idle, and every kind of statement after it.
+    let refused = [
+        "INSERT INTO t VALUES (1)",
+        "COMMIT",
+        "SELECT a FROM t",
+        "CREATE TABLE u (a BIGINT)",
+        "SHOW TABLES",
+        "DESCRIBE t",
+        "EXPLAIN SELECT a FROM t",
+        "BEGIN",
+        "nonsense",
+        "ROLLBACK now",
+        "INSERT INTO t VALUES (1)",
+        "COMMIT",
+    ];
+    let script = format!(
+        "{}{};\nROLLBACK;\nSELECT a FROM t;\nBEGIN;\nROLLBACK;\n",
+        retry.split_inclusive('\n').next().unwrap(),
+        refused.join(";\n")
+    );
+    let (errors, lines) = terminal(&db, &script);
+    let mut expected = vec![(1, "DUPLICATE_TRANSACTION")];
+    let end = 1 + refused.len() as u64;
+    expected.extend((2..=end).map(|at| (at, "TXN_ABORTED")));
+    assert_eq!(errors, codes(&expected));
+    assert_eq!(
+        lines[0],
+        format!(
+            r#"{{"schema":"boundsdb.sql/1","statement":{},"kind":"rollback","revision":"2"}}"#,
+            end + 1
+        )
+    );
+    assert_eq!(lines[1], read_line(end + 2, 2, &[1]));
+    assert_eq!(lines.len(), 4, "{lines:?}");
+
+    // From an open transaction with an uncommitted row.
+    let script = format!("BEGIN;\nINSERT INTO t VALUES (7);\n{retry}ROLLBACK;\nSELECT a FROM t;\n");
+    let (errors, lines) = terminal(&db, &script);
+    let expected = [(3, "TXN_STATE"), (4, "TXN_ABORTED"), (5, "TXN_ABORTED")];
+    assert_eq!(errors, codes(&expected));
+    assert_eq!(lines.last().unwrap(), &read_line(7, 2, &[1]));
+
+    // From a failed transaction.
+    let script = format!("BEGIN;\nnonsense;\n{retry}ROLLBACK;\nSELECT a FROM t;\n");
+    let (errors, lines) = terminal(&db, &script);
+    let expected = [
+        (2, "SYNTAX_ERROR"),
+        (3, "TXN_ABORTED"),
+        (4, "TXN_ABORTED"),
+        (5, "TXN_ABORTED"),
+    ];
+    assert_eq!(errors, codes(&expected));
+    assert_eq!(lines.last().unwrap(), &read_line(7, 2, &[1]));
+
+    // A BEGIN that does not parse, however it is written.
+    for begin in [
+        "BEGIN TRANSACTION ID",
+        "BEGIN TRANSACTION ID 'abc'",
+        "-- retry\n/* of; */ begin now",
+        "\u{feff}\u{200b}Begin",
+        "BEGIN\u{a0}TRANSACTION",
+    ] {
+        let script = format!("{begin};\nINSERT INTO t VALUES (8);\nCOMMIT;\n");
+        let (errors, lines) = terminal(&db, &script);
+        assert_eq!(
+            errors[1..],
+            codes(&[(2, "TXN_ABORTED"), (3, "TXN_ABORTED")]),
+            "{begin}"
+        );
+        assert!(lines.is_empty(), "{begin}: {lines:?}");
+    }
+
+    // Text without a semicolon before a pasted retry becomes one statement with
+    // it, wherever the BEGIN then stands.
+    let paste = "BEGIN TRANSACTION ID '0123456789abcdef0123456789abcdef';\n\
+                 INSERT INTO t VALUES (1);\nINSERT INTO t VALUES (1);\nCOMMIT;\n";
+    let mut scripts: Vec<_> = [
+        "SELECT a FROM t\n",
+        "SELECT a FROM t",
+        "COMMIT\n",
+        "INSERT INTO t VALUES (9)\n",
+        "foo\n",
+        "\u{1b}[200~",
+        "SELECT 1\n",
+        "SELECT 1",
+        // The comment takes the first INSERT into the statement.
+        "SELECT 1 -- ",
+    ]
+    .iter()
+    .map(|before| {
+        let pieces = if before.ends_with("-- ") { 3 } else { 4 };
+        (format!("{before}{paste}"), pieces)
+    })
+    .collect();
+    // An open quote takes a whole retry; the next paste is refused as well.
+    scripts.push((format!("'\n{retry}';\n{retry}"), 4));
+    for (script, pieces) in scripts {
+        let (errors, lines) = terminal(&db, &script);
+        assert_eq!(errors[0].0, 1, "{script}");
+        let later: Vec<_> = (2..=pieces).map(|at| (at, "TXN_ABORTED")).collect();
+        assert_eq!(errors[1..], codes(&later), "{script}");
+        assert!(lines.is_empty(), "{script}: {lines:?}");
+    }
+    assert_eq!(last_line(&db, "SELECT a FROM t"), read_line(1, 2, &[1]));
+
+    // A command is no terminal session: it stops at its first error.
+    let sql = "nonsense; INSERT INTO t VALUES (9)";
+    let out = spawn(&["sql", &db, "-c", sql], TERMINAL)
+        .wait_with_output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(last_line(&db, "SELECT a FROM t"), read_line(1, 2, &[1]));
+
+    // The row of the discarded transaction is never published.
+    let script = "BEGIN;\nINSERT INTO t VALUES (2);\nBEGIN;\nROLLBACK;\n\
+                  INSERT INTO t VALUES (3);\nCOMMIT;\nSELECT a FROM t;\n";
+    let (errors, lines) = terminal(&db, script);
+    assert_eq!(errors, codes(&[(3, "TXN_STATE"), (6, "TXN_STATE")]));
+    // The write after the ROLLBACK is announced as one of its own.
+    let begin = r#"{"schema":"boundsdb.sql/1","statement":5,"kind":"begin","#;
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with(begin) && line.ends_with(r#""implicit":true}"#)),
+        "{lines:?}"
+    );
+    assert_eq!(lines.last().unwrap(), &read_line(7, 3, &[1, 3]));
+
+    // Input that ends before the ROLLBACK publishes nothing either.
+    let (errors, _) = terminal(&db, "BEGIN;\nINSERT INTO t VALUES (4);\nBEGIN;\n");
+    assert_eq!(errors, codes(&[(3, "TXN_STATE"), (0, "TXN_STATE")]));
+    assert_eq!(last_line(&db, "SELECT a FROM t"), read_line(1, 3, &[1, 3]));
+}
+
+#[test]
+fn lost_output_inside_a_rows_line_keeps_no_uncommitted_row() {
+    let temp = Temp::new("output");
+    let db = temp.store();
+    last_line(&db, "CREATE TABLE t (b TEXT)");
+    // Longer than a pipe holds, so that the line is cut while it is written.
+    let value = format!("('{}')", "x".repeat(1000));
+    let script = format!(
+        "BEGIN;\nINSERT INTO t VALUES {};\nSELECT b FROM t;\nCOMMIT;\n",
+        vec![value; 500].join(",")
+    );
+    let mut child = spawn(&["sql", &db], &[]);
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let mut output = child.stdout.take().unwrap();
+    let mut seen = Vec::new();
+    while !String::from_utf8_lossy(&seen).contains("\"rows\":[") {
+        let mut chunk = [0; 512];
+        let length = output.read(&mut chunk).unwrap();
+        assert_ne!(length, 0, "no rows line");
+        seen.extend_from_slice(&chunk[..length]);
+    }
+    drop(output);
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(5), "{err}");
+    assert!(err.contains(r#""code":"IO_ERROR""#), "{err}");
+    assert!(err.contains(r#""statement":3"#), "{err}");
+    let left = last_line(&db, "SELECT b FROM t");
+    assert!(left.contains(r#""revision":"1""#), "{left}");
+    assert!(left.ends_with(r#""rows":[]}"#), "{left}");
+}

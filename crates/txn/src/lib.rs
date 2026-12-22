@@ -86,6 +86,8 @@ impl Transaction {
         if self.failed {
             return Err(aborted());
         }
+        // Stays set when the rows' source panics, so that nothing else commits.
+        self.failed = true;
         let staged = match write {
             Write::Change(change) => self.staged.change(change).map(|()| 0),
             Write::Rows { table, rows } => {

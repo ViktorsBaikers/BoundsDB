@@ -1,8 +1,18 @@
-use crate::{DataType, Error, ErrorCode, Value};
+use crate::limits::MAX_VALUE_BYTES;
+use crate::value::pow10;
+use crate::{DataType, Error, ErrorCode, Value, Wide, limit_exceeded};
 
 /// The value as a column of `target` stores it. `INSERT` and `load` use this.
 pub fn assign(value: Value, target: DataType) -> Result<Value, Error> {
     if value.fits(target) {
+        let length = match &value {
+            Value::Text(text) => text.len(),
+            Value::Bytes(bytes) => bytes.len(),
+            _ => 0,
+        };
+        if length > MAX_VALUE_BYTES {
+            return Err(limit_exceeded("MAX_VALUE_BYTES", MAX_VALUE_BYTES));
+        }
         return Ok(value);
     }
     match value.data_type() {
@@ -30,9 +40,22 @@ pub fn assign(value: Value, target: DataType) -> Result<Value, Error> {
 
 /// Lossless conversion between numeric types.
 fn convert(value: Value, target: DataType) -> Result<Value, Error> {
-    let source = value.data_type().map(|t| t.to_string()).unwrap_or_default();
-    Err(Error::new(
-        ErrorCode::Unsupported,
-        format!("converting a {source} value to {target} is not supported yet"),
-    ))
+    let lossy = || {
+        let message = format!("a value cannot be stored as {target} without loss");
+        Error::new(ErrorCode::TypeMismatch, message)
+    };
+    let (unscaled, scale) = value.numeric().ok_or_else(lossy)?;
+    let wanted = target.scale();
+    let number = if scale <= wanted {
+        Wide::product(unscaled, pow10(wanted - scale))
+    } else {
+        // A caller of `load` may give any scale, also one that no power of ten reaches.
+        let step = 10i128.checked_pow(u32::from(scale - wanted));
+        let exact = match step {
+            Some(step) => (unscaled % step == 0).then(|| unscaled / step),
+            None => (unscaled == 0).then_some(0),
+        };
+        Wide::product(exact.ok_or_else(lossy)?, 1)
+    };
+    Value::from_wide(number, target)
 }

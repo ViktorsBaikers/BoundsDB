@@ -1,13 +1,14 @@
 use boundsdb_types::{Error, limits};
 
-use crate::ast::{Insert, Statement};
+use crate::ast::{Insert, Name, Statement};
 use crate::cursor::Cursor;
 use crate::expr::expression;
+use crate::lexer::TokenKind;
 
 /// The items between parentheses, at most `MAX_COLUMNS`.
 fn list<T>(
     c: &mut Cursor<'_>,
-    item: fn(&mut Cursor<'_>) -> Result<T, Error>,
+    mut item: impl FnMut(&mut Cursor<'_>) -> Result<T, Error>,
 ) -> Result<Vec<T>, Error> {
     c.expect("(")?;
     let mut items = Vec::new();
@@ -20,6 +21,19 @@ fn list<T>(
             c.expect(")")?;
             return Ok(items);
         }
+    }
+}
+
+/// Names the row of a value that could not be parsed, and its column. Without a
+/// column list only the catalog knows the name, so the error takes the
+/// position, which the session replaces.
+fn in_row(mut error: Error, row: u64, at: usize, table: &Name, columns: &[Name]) -> Error {
+    error.row = Some(row);
+    let error = error.with("table", &table.text);
+    match columns.get(at) {
+        Some(column) => error.with("columns", &column.text),
+        None if columns.is_empty() => error.with("position", at),
+        None => error,
     }
 }
 
@@ -38,7 +52,13 @@ pub(crate) fn insert(c: &mut Cursor<'_>) -> Result<Insert, Error> {
     let (mut rows, mut row_spans) = (Vec::new(), Vec::new());
     loop {
         let start = c.start();
-        rows.push(list(c, expression)?);
+        let (number, mut at) = (rows.len() as u64 + 1, 0);
+        rows.push(list(c, |c| {
+            let value = expression(c);
+            let value = value.map_err(|error| in_row(error, number, at, &table, &columns));
+            at += 1;
+            value
+        })?);
         row_spans.push(c.span_from(start));
         if !c.eat(",") {
             break;
@@ -65,7 +85,16 @@ pub(crate) fn begin(c: &mut Cursor<'_>) -> Result<Statement, Error> {
 
 /// `BEGIN TRANSACTION ID '<32 hex digits>'`.
 fn supplied_identity(c: &mut Cursor<'_>) -> Result<Statement, Error> {
-    Err(c.unsupported("a supplied transaction identity"))
+    c.expect("id")?;
+    let TokenKind::Text(text) = c.kind() else {
+        return Err(c.syntax("expected the identity as a string"));
+    };
+    let id = text.parse().map_err(|mut error: Error| {
+        error.span = Some(c.span());
+        error
+    })?;
+    c.advance();
+    Ok(Statement::Begin { id: Some(id) })
 }
 
 pub(crate) fn commit(c: &mut Cursor<'_>) -> Result<Statement, Error> {

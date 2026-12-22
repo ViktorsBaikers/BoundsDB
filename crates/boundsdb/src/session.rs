@@ -100,8 +100,8 @@ fn values<'a>(
                 let Some(source) = at.map(|at| &row[at]) else {
                     return Ok(Value::Null);
                 };
-                let value = boundsdb_runtime::eval(source, empty, params)?;
-                assign(value, column.data_type)
+                boundsdb_runtime::eval(source, empty, params)
+                    .and_then(|value| assign(value, column.data_type))
                     .map_err(|e| e.with("table", &table.name).with("columns", &column.name))
             })
             .collect()
@@ -130,22 +130,24 @@ fn stage(transaction: &mut Transaction, plan: &Plan, params: &[Value]) -> Result
     }
 }
 
-/// Answers a read from one snapshot.
-fn read(
-    root: &Root,
-    plan: &Plan,
-    params: &[Value],
-) -> Result<(Vec<Column>, Vec<Vec<Value>>), Error> {
-    match plan {
+/// Answers a read from `root`, which its plan was bound or checked against.
+fn read(root: &Root, plan: &Plan, params: &[Value], uncommitted: bool) -> Result<Outcome, Error> {
+    let (columns, rows) = match plan {
         Plan::Query(query) => {
             let rows = boundsdb_runtime::run(query, root.rows(query.table), params)?;
-            Ok((query.columns.clone(), rows))
+            (query.columns.clone(), rows)
         }
-        Plan::Explain(query) => boundsdb_binder::explain(query, root.catalog()),
-        Plan::ShowTables => crate::catalog::show_tables(root),
-        Plan::Describe(table) => crate::catalog::describe(root, *table),
-        _ => Err(Error::new(ErrorCode::InvalidArgument, "not a read")),
-    }
+        Plan::Explain(query) => boundsdb_binder::explain(query, root.catalog())?,
+        Plan::ShowTables => crate::catalog::show_tables(root)?,
+        Plan::Describe(table) => crate::catalog::describe(root, *table)?,
+        _ => return Err(Error::new(ErrorCode::InvalidArgument, "not a read")),
+    };
+    Ok(Outcome::Rows(Rows {
+        revision: root.revision(),
+        uncommitted,
+        columns,
+        rows,
+    }))
 }
 
 impl<'a> Session<'a> {
@@ -166,16 +168,32 @@ impl<'a> Session<'a> {
     /// Opens a transaction on the newest revision. An identity that is committed
     /// already is refused with its revision.
     pub fn begin(&mut self, id: Option<TransactionId>) -> Result<TransactionId, Error> {
-        if self.transaction.is_some() {
-            return Err(state("a transaction is open already"));
+        match &self.transaction {
+            Some(transaction) if transaction.failed() => return Err(aborted()),
+            Some(_) => return Err(state("a transaction is open already")),
+            None => {}
         }
-        let id = id.unwrap_or(self.next);
-        self.transaction = Some(Transaction::begin(&self.database.store, id)?);
+        let transaction = match id {
+            Some(id) => Transaction::begin(&self.database.store, id)?,
+            None => self.begin_announced()?,
+        };
+        let id = transaction.id();
+        self.transaction = Some(transaction);
         self.scope = scope();
         if id == self.next {
             self.next = TransactionId::random();
         }
         Ok(id)
+    }
+
+    /// Begins under the announced identity. One that another session has
+    /// committed is refused this once, and the session draws a new one.
+    fn begin_announced(&mut self) -> Result<Transaction, Error> {
+        let begun = Transaction::begin(&self.database.store, self.next);
+        if begun.is_err() {
+            self.next = TransactionId::random();
+        }
+        begun
     }
 
     /// Makes the open transaction the next revision, durably.
@@ -207,17 +225,46 @@ impl<'a> Session<'a> {
         result
     }
 
-    /// Parses a statement; refuses it in a failed transaction unless it ends it.
-    fn parse(&mut self, sql: &str) -> Result<Parsed, Error> {
-        let parsed = self.fail(parse_statement(sql))?;
-        let ends = matches!(
-            StatementKind::of(&parsed.statement),
-            StatementKind::Commit | StatementKind::Rollback
-        );
+    /// Refuses in a failed transaction all but `COMMIT` and `ROLLBACK`, which
+    /// answer for themselves. A statement that has no kind did not parse.
+    fn usable(&self, kind: Option<StatementKind>) -> Result<(), Error> {
+        let ends = matches!(kind, Some(StatementKind::Commit | StatementKind::Rollback));
         match &self.transaction {
             Some(transaction) if transaction.failed() && !ends => Err(aborted()),
-            _ => Ok(parsed),
+            _ => Ok(()),
         }
+    }
+
+    /// Replaces the position that a parse error has in an `INSERT` row without a
+    /// column list by the name of the column.
+    fn name_column(&self, mut error: Error) -> Error {
+        let position = error.details.iter().position(|(key, _)| *key == "position");
+        let Some(position) = position else {
+            return error;
+        };
+        let (_, position) = error.details.remove(position);
+        let pinned;
+        let catalog = match &self.transaction {
+            Some(transaction) => transaction.root().catalog(),
+            None => {
+                pinned = self.database.store.root();
+                pinned.catalog()
+            }
+        };
+        let table = error.detail("table").and_then(|name| catalog.find(name));
+        let column = table.and_then(|table| table.columns.get(position.parse::<usize>().ok()?));
+        match column {
+            Some(column) => error.with("columns", &column.name),
+            None => error,
+        }
+    }
+
+    /// Parses a statement; refuses it in a failed transaction unless it ends it.
+    fn parse(&mut self, sql: &str) -> Result<Parsed, Error> {
+        let parsed = parse_statement(sql).map_err(|error| self.name_column(error));
+        let kind = parsed.as_ref().ok();
+        self.usable(kind.map(|parsed| StatementKind::of(&parsed.statement)))?;
+        self.fail(parsed)
     }
 
     fn bind(&self, sql: &str, parsed: &Parsed, root: &Root) -> Result<Prepared, Error> {
@@ -258,7 +305,7 @@ impl<'a> Session<'a> {
             }
             None if StatementKind::of(&parsed.statement) == StatementKind::Write => {
                 // Bound against the snapshot that the write commits on.
-                let mut transaction = Transaction::begin(&self.database.store, self.next)?;
+                let mut transaction = self.begin_announced()?;
                 let bound = self.bind(sql, &parsed, transaction.root())?;
                 check_count(&bound, params)?;
                 let plan = bound.plan_for(transaction.root().catalog(), None)?;
@@ -268,7 +315,13 @@ impl<'a> Session<'a> {
             None => {
                 let root = self.database.store.root();
                 let bound = self.bind(sql, &parsed, &root)?;
-                self.execute_prepared(&bound, params)
+                if bound.kind() != StatementKind::Read {
+                    return self.execute_prepared(&bound, params);
+                }
+                // Read where it was bound: the newest root can have another schema.
+                check_count(&bound, params)?;
+                let plan = bound.plan_for(root.catalog(), None)?;
+                read(&root, &plan, params, false)
             }
         }
     }
@@ -289,6 +342,7 @@ impl<'a> Session<'a> {
         prepared: &Prepared,
         params: &[Value],
     ) -> Result<Outcome, Error> {
+        self.usable(Some(prepared.kind()))?;
         if prepared.open != self.database.open {
             let message = "the statement was prepared for another database";
             return self.fail(Err(Error::new(ErrorCode::InvalidArgument, message)));
@@ -321,30 +375,38 @@ impl<'a> Session<'a> {
     }
 
     fn write(&mut self, prepared: &Prepared, params: &[Value]) -> Result<Outcome, Error> {
+        self.staged(|transaction, scope| {
+            let plan = prepared.plan_for(transaction.root().catalog(), scope)?;
+            stage(transaction, &plan, params)
+        })
+    }
+
+    /// Stages one write into the open transaction, or commits it on its own.
+    /// The second argument of `write` names the schema of the open transaction.
+    pub(crate) fn staged(
+        &mut self,
+        write: impl FnOnce(&mut Transaction, Option<u64>) -> Result<u64, Error>,
+    ) -> Result<Outcome, Error> {
         let scope = self.scope;
         if let Some(transaction) = &mut self.transaction {
             if transaction.failed() {
                 return Err(aborted());
             }
             let scope = transaction.changed_catalog().then_some(scope);
-            let result = prepared
-                .plan_for(transaction.root().catalog(), scope)
-                .and_then(|plan| stage(transaction, &plan, params));
+            let result = write(transaction, scope);
             return Ok(Outcome::Changed {
                 rows: self.fail(result)?,
                 committed: None,
             });
         }
-        let mut transaction = Transaction::begin(&self.database.store, self.next)?;
-        let plan = prepared.plan_for(transaction.root().catalog(), None)?;
-        let rows = stage(&mut transaction, &plan, params)?;
+        let mut transaction = self.begin_announced()?;
+        let rows = write(&mut transaction, None)?;
         self.autocommit(transaction, rows)
     }
 
     fn answer(&self, prepared: &Prepared, params: &[Value]) -> Result<Outcome, Error> {
         let pinned;
         let (root, scope, uncommitted) = match &self.transaction {
-            Some(transaction) if transaction.failed() => return Err(aborted()),
             Some(transaction) => (
                 transaction.root(),
                 transaction.changed_catalog().then_some(self.scope),
@@ -356,16 +418,19 @@ impl<'a> Session<'a> {
             }
         };
         let plan = prepared.plan_for(root.catalog(), scope)?;
-        let (columns, rows) = read(root, &plan, params)?;
-        Ok(Outcome::Rows(Rows {
-            revision: root.revision(),
-            uncommitted,
-            columns,
-            rows,
-        }))
+        read(root, &plan, params, uncommitted)
     }
 
-    /// Adds rows from a source, each with one value for each named column.
+    /// Adds rows from a source, each with one value for each named column, in
+    /// the order of `columns`. A column that is not named is null. Names are
+    /// matched exactly as the catalog stores them, and at least one is needed.
+    ///
+    /// The load is whole or absent. Outside a transaction it commits on success;
+    /// inside one it is staged, and a refusal fails the transaction. A value is
+    /// converted only between numeric types and only without loss. A refused
+    /// row is named by its number, counted from one, and no later row is taken.
+    /// A source that can fail ends the batch early, so load inside `BEGIN` and
+    /// roll back when it did.
     pub fn load(
         &mut self,
         table: &str,

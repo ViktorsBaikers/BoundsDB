@@ -1,3 +1,4 @@
+use std::fmt::{self, Display, Formatter};
 use std::io::{ErrorKind, IsTerminal, Read};
 use std::path::Path;
 use std::process::ExitCode;
@@ -38,6 +39,9 @@ struct Script<'a> {
     splitter: Splitter,
     /// A terminal session goes on after an error.
     terminal: bool,
+    /// A refused statement held `BEGIN` and no `ROLLBACK` has followed. The
+    /// statements after it would otherwise commit on their own.
+    refused: bool,
     /// The rows written so far in the open `BEGIN`.
     written: Option<u64>,
     last: u64,
@@ -61,43 +65,82 @@ fn rebase(mut error: Error, piece: &Piece) -> Error {
     error
 }
 
-fn line(statement: u64, kind: &str, more: Vec<(&'static str, Json)>) -> Result<(), Failure> {
+fn head(statement: u64, kind: &str, more: Vec<(&'static str, Json)>) -> Json {
     let mut fields = vec![
         ("schema", Json::text("boundsdb.sql/1")),
         ("statement", Json::Number(statement)),
         ("kind", Json::text(kind)),
     ];
     fields.extend(more);
-    crate::emit(Json::Object(fields)).map_err(|error| Failure {
+    Json::Object(fields)
+}
+
+fn emit(line: impl Display) -> Result<(), Failure> {
+    crate::emit(line).map_err(|error| Failure {
         error,
         output: true,
     })
 }
 
-fn rows_line(statement: u64, rows: &Rows) -> Result<(), Failure> {
-    let columns = rows.columns.iter().map(|column| {
-        Json::Object(vec![
-            ("name", Json::text(&column.name)),
-            ("type", Json::text(column.data_type)),
-        ])
-    });
-    let values = rows.rows.iter();
-    let values = values.map(|row| Json::Array(row.iter().map(crate::value).collect()));
-    line(
-        statement,
-        "rows",
-        vec![
-            ("revision", Json::text(rows.revision)),
-            ("uncommitted", Json::Bool(rows.uncommitted)),
-            ("columns", Json::Array(columns.collect())),
-            ("rows", Json::Array(values.collect())),
-        ],
-    )
+fn line(statement: u64, kind: &str, more: Vec<(&'static str, Json)>) -> Result<(), Failure> {
+    emit(head(statement, kind, more))
+}
+
+/// The line of a result, written row by row, so that no second copy of the
+/// result is built.
+struct RowsLine<'a> {
+    statement: u64,
+    rows: &'a Rows,
+}
+
+impl Display for RowsLine<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let rows = self.rows;
+        let columns = rows.columns.iter().map(|column| {
+            Json::Object(vec![
+                ("name", Json::text(&column.name)),
+                ("type", Json::text(column.data_type)),
+            ])
+        });
+        let head = head(
+            self.statement,
+            "rows",
+            vec![
+                ("revision", Json::text(rows.revision)),
+                ("uncommitted", Json::Bool(rows.uncommitted)),
+                ("columns", Json::Array(columns.collect())),
+            ],
+        );
+        // The object stays open for the rows.
+        let head = head.to_string();
+        let head = head.strip_suffix('}').ok_or(fmt::Error)?;
+        write!(f, "{head},\"rows\":[")?;
+        for (i, row) in rows.rows.iter().enumerate() {
+            if i > 0 {
+                f.write_str(",")?;
+            }
+            Json::Array(row.iter().map(crate::value).collect()).fmt(f)?;
+        }
+        f.write_str("]}")
+    }
 }
 
 impl Script<'_> {
     fn statement(&mut self, piece: &Piece) -> Result<(), Failure> {
         let number = piece.number;
+        if self.refused {
+            // As in a failed transaction, only ROLLBACK runs.
+            let prepared = self.session.prepare(&piece.text);
+            if !prepared.is_ok_and(|prepared| prepared.kind() == StatementKind::Rollback) {
+                let message = "an earlier refused statement held BEGIN";
+                return Err(Error::new(ErrorCode::TxnAborted, message).into());
+            }
+            self.refused = false;
+            // A BEGIN refused outside a transaction left nothing to discard.
+            let revision = self.session.rollback();
+            let revision = revision.unwrap_or_else(|_| self.database.revision());
+            return self.rolled_back(number, revision);
+        }
         let prepared = self.session.prepare(&piece.text)?;
         let kind = prepared.kind();
         if kind == StatementKind::Write && self.written.is_none() {
@@ -121,7 +164,10 @@ impl Script<'_> {
             false => None,
         };
         match outcome? {
-            Outcome::Rows(rows) => rows_line(number, &rows),
+            Outcome::Rows(rows) => emit(RowsLine {
+                statement: number,
+                rows: &rows,
+            }),
             Outcome::Begun(transaction) => {
                 self.written = Some(0);
                 let fields = vec![
@@ -160,13 +206,15 @@ impl Script<'_> {
                 line(number, "commit", fields)
                     .map_err(|failure| after_commit(failure, transaction, revision))
             }
-            Outcome::RolledBack(revision) => {
-                self.written = None;
-                let fields = vec![("revision", Json::text(revision))];
-                line(number, "rollback", fields)
-            }
+            Outcome::RolledBack(revision) => self.rolled_back(number, revision),
             _ => Err(Error::new(ErrorCode::Unsupported, "an outcome without output").into()),
         }
+    }
+
+    fn rolled_back(&mut self, number: u64, revision: Revision) -> Result<(), Failure> {
+        self.written = None;
+        let fields = vec![("revision", Json::text(revision))];
+        line(number, "rollback", fields)
     }
 
     /// Runs every complete statement. `Err` ends the run with that exit code.
@@ -183,6 +231,9 @@ impl Script<'_> {
                 if output || !self.terminal {
                     return Err(code);
                 }
+                // Anywhere in the text: a pasted BEGIN can be merged into what
+                // stands before it (A10).
+                self.refused |= piece.text.to_ascii_lowercase().contains("begin");
             }
         }
     }
@@ -255,7 +306,11 @@ pub fn run(path: &Path, command: Option<&str>) -> Result<ExitCode, Error> {
         database: &database,
         session: database.session(),
         splitter: Splitter::new(),
-        terminal: command.is_none() && std::io::stdin().is_terminal(),
+        // No test has a terminal, so a debug build lets one ask for its session.
+        terminal: command.is_none()
+            && (std::io::stdin().is_terminal()
+                || cfg!(debug_assertions) && std::env::var_os("BOUNDSDB_TEST_TERMINAL").is_some()),
+        refused: false,
         written: None,
         last: 0,
     };

@@ -2,10 +2,10 @@ use boundsdb_catalog::Catalog;
 use boundsdb_syntax::ast::Insert;
 use boundsdb_types::{Error, ErrorCode, FieldId};
 
+use crate::at;
 use crate::expr::Binder;
 use crate::plan::InsertPlan;
 use crate::select::find_table;
-use crate::{at, unsupported};
 
 pub(crate) fn bind_insert(statement: &Insert, catalog: &Catalog) -> Result<InsertPlan, Error> {
     let table = find_table(catalog, &statement.table)?;
@@ -44,23 +44,14 @@ pub(crate) fn bind_insert(statement: &Insert, catalog: &Catalog) -> Result<Inser
         for (source, &target) in row.iter().zip(&targets) {
             let column = table.column_by_id(target).expect("a target is a column");
             let mut binder = Binder::new(None, None, &mut literals);
-            let value = binder.expression(source, Some(column.data_type))?;
-            // A conversion between numeric types is not supported. It is refused
-            // where it is written; every other refusal of a value waits for its row.
-            let (from, to) = (value.data_type, column.data_type);
-            if from != to
-                && from.is_numeric()
-                && to.is_numeric()
-                && (from.is_integer() || to.is_integer() || from.scale() != to.scale())
-            {
-                let what = format!("converting a {from} value to {to}");
-                let mut error = unsupported(&what, source.span);
+            // The conversion to the column type, and its refusal, wait for the row.
+            let value = binder.expression(source, Some(column.data_type));
+            values.push(value.map_err(|mut error| {
                 error.row = Some(number);
-                return Err(error
+                error
                     .with("table", &table.name)
-                    .with("columns", &column.name));
-            }
-            values.push(value);
+                    .with("columns", &column.name)
+            })?);
         }
         rows.push(values);
     }
