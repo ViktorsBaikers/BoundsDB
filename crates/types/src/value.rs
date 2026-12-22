@@ -136,6 +136,15 @@ impl Value {
         matches!(self, Value::Null)
     }
 
+    /// The bytes that the value holds on the heap.
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Value::Text(text) => text.len(),
+            Value::Bytes(bytes) => bytes.len(),
+            _ => 0,
+        }
+    }
+
     /// The type of the value; a decimal gets the widest precision.
     pub fn data_type(&self) -> Option<DataType> {
         Some(match *self {
@@ -231,6 +240,28 @@ impl Value {
         }
     }
 
+    /// The value of `CAST(value AS data_type)`, for the pairs of types that
+    /// lose nothing. `TEXT` that cannot be read as the type without rounding is
+    /// `UNSUPPORTED`, other text `TYPE_MISMATCH`, and a value outside the range
+    /// `ARITHMETIC_OVERFLOW`.
+    pub fn cast(self, data_type: DataType) -> Result<Value, Error> {
+        Ok(match (self, data_type) {
+            (Value::Null, _) => Value::Null,
+            (Value::Text(text), DataType::Text) => Value::Text(text),
+            (value, DataType::Text) => Value::Text(value.to_string()),
+            (Value::Text(text), DataType::Boolean) => match text.as_str() {
+                "true" => Value::Boolean(true),
+                "false" => Value::Boolean(false),
+                _ => return Err(unreadable(data_type)),
+            },
+            (Value::Text(text), DataType::Date) => date_text(&text)?,
+            (Value::Text(text), DataType::Timestamp) => timestamp_text(&text)?,
+            (Value::Text(text), _) if data_type.is_numeric() => number_text(&text, data_type)?,
+            (Value::Date(days), DataType::Timestamp) => Value::Timestamp(i64::from(days) * DAY),
+            (value, _) => value.widen(data_type)?,
+        })
+    }
+
     /// `None` when either side is null or the two cannot be compared.
     pub fn compare(&self, other: &Value) -> Option<Ordering> {
         if let (Some((a, x)), Some((b, y))) = (self.numeric(), other.numeric()) {
@@ -311,6 +342,125 @@ impl Value {
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(bytes);
+}
+
+fn unreadable(data_type: DataType) -> Error {
+    let message = format!("the text is not a {data_type}");
+    Error::new(ErrorCode::TypeMismatch, message)
+}
+
+fn rounding(data_type: DataType) -> Error {
+    let message = format!("the text has more fraction digits than {data_type} holds");
+    Error::new(ErrorCode::Unsupported, message)
+}
+
+fn outside(data_type: DataType) -> Error {
+    let message = format!("the value does not fit {data_type}");
+    Error::new(ErrorCode::ArithmeticOverflow, message)
+}
+
+fn digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The whole and the fraction of `text`, where a point needs digits after it.
+fn split_fraction(text: &str) -> Option<(&str, &str)> {
+    match text.split_once('.') {
+        Some((whole, fraction)) => digits(fraction).then_some((whole, fraction)),
+        None => Some((text, "")),
+    }
+}
+
+/// `-?digits[.digits]`.
+fn number_text(text: &str, data_type: DataType) -> Result<Value, Error> {
+    let (negative, unsigned) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (whole, fraction) = split_fraction(unsigned)
+        .filter(|&(whole, _)| digits(whole))
+        .ok_or_else(|| unreadable(data_type))?;
+    let scale = usize::from(data_type.scale());
+    if fraction.len() > scale {
+        return Err(rounding(data_type));
+    }
+    let mut number: i128 = 0;
+    let padding = std::iter::repeat_n(b'0', scale - fraction.len());
+    for digit in whole.bytes().chain(fraction.bytes()).chain(padding) {
+        let digit = i128::from(digit - b'0');
+        // Below zero, so that the lowest number can be read.
+        let next = number.checked_mul(10).and_then(|n| n.checked_sub(digit));
+        number = next.ok_or_else(|| outside(data_type))?;
+    }
+    if !negative {
+        number = number.checked_neg().ok_or_else(|| outside(data_type))?;
+    }
+    Value::from_wide(Wide::from_i128(number), data_type)
+}
+
+/// Whether `text` has the form of `pattern`, where `9` stands for a digit.
+fn shaped(text: &str, pattern: &str) -> bool {
+    text.len() == pattern.len()
+        && text.bytes().zip(pattern.bytes()).all(|(b, p)| match p {
+            b'9' => b.is_ascii_digit(),
+            p => b == p,
+        })
+}
+
+/// The digits of `text` between two byte offsets that `shaped` checked.
+fn part(text: &str, from: usize, to: usize) -> i64 {
+    let digits = text.bytes().take(to).skip(from);
+    digits.fold(0, |n, digit| n * 10 + i64::from(digit - b'0'))
+}
+
+/// The days from 1970-01-01 of a text that starts with `9999-99-99`.
+fn calendar(text: &str, data_type: DataType) -> Result<(i64, i64), Error> {
+    let (year, month, day) = (part(text, 0, 4), part(text, 5, 7), part(text, 8, 10));
+    // Years that start in March, so that the leap day is their last.
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = shifted.div_euclid(400);
+    let of_era = shifted.rem_euclid(400);
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
+    // A day that the month does not have reads back as another one.
+    if civil(days) != (year, month, day) {
+        return Err(unreadable(data_type));
+    }
+    Ok((year, days))
+}
+
+/// `YYYY-MM-DD`.
+fn date_text(text: &str) -> Result<Value, Error> {
+    if !shaped(text, "9999-99-99") {
+        return Err(unreadable(DataType::Date));
+    }
+    match calendar(text, DataType::Date)? {
+        (0, _) => Err(outside(DataType::Date)),
+        (_, days) => Ok(Value::Date(days as i32)),
+    }
+}
+
+/// `YYYY-MM-DD HH:MM:SS` with up to six fraction digits.
+fn timestamp_text(text: &str) -> Result<Value, Error> {
+    let data_type = DataType::Timestamp;
+    let (head, fraction) = split_fraction(text).ok_or_else(|| unreadable(data_type))?;
+    if !shaped(head, "9999-99-99 99:99:99") {
+        return Err(unreadable(data_type));
+    }
+    let (year, days) = calendar(head, data_type)?;
+    let (hour, minute, second) = (part(head, 11, 13), part(head, 14, 16), part(head, 17, 19));
+    if hour > 23 || minute > 59 || second > 59 {
+        return Err(unreadable(data_type));
+    }
+    if fraction.len() > 6 {
+        return Err(rounding(data_type));
+    }
+    if year == 0 {
+        return Err(outside(data_type));
+    }
+    let micros = part(fraction, 0, fraction.len()) * 10i64.pow(6 - fraction.len() as u32);
+    let seconds = (hour * 60 + minute) * 60 + second;
+    Ok(Value::Timestamp(days * DAY + seconds * 1_000_000 + micros))
 }
 
 /// The year, month and day of a count of days from 1970-01-01.
@@ -530,6 +680,12 @@ mod tests {
         let mut outside = Vec::new();
         Value::Date(MAX_DATE + 1).encode(&mut outside);
         assert!(Value::decode(&mut Reader::new(&outside), DataType::Date).is_err());
+        // Every day of the range reads back from its own text.
+        for days in MIN_DATE..=MAX_DATE {
+            let text = Value::Date(days).to_string();
+            let read = Value::Text(text).cast(DataType::Date).unwrap();
+            assert_eq!(read, Value::Date(days));
+        }
         assert!(
             !Value::Decimal {
                 unscaled: 100_000,

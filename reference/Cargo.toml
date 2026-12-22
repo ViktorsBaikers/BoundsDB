@@ -1,0 +1,13 @@
+[package]
+name = "boundsdb-reference"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+# A workspace of its own: the reference links no crate of the engine.
+[workspace]
+
+# The tests alone drive the engine, as SQL text through its public library.
+[dev-dependencies]
+boundsdb = { path = "../crates/boundsdb" }

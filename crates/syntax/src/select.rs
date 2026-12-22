@@ -69,14 +69,13 @@ pub(crate) fn select(c: &mut Cursor<'_>) -> Result<Select, Error> {
     if c.is("having") {
         return Err(c.unsupported("HAVING"));
     }
-    let mut order_by = Vec::new();
-    if c.eat("order") {
-        c.expect("by")?;
-        order_by.push(order_item(c)?);
-        if c.is(",") {
-            more_keys(c, &mut order_by)?;
+    let order_by = match c.eat("order") {
+        true => {
+            c.expect("by")?;
+            keys(c, order_item)?
         }
-    }
+        false => Vec::new(),
+    };
     let limit = match c.is("limit") {
         true => Some(limit(c)?),
         false => None,
@@ -118,26 +117,52 @@ fn order_item(c: &mut Cursor<'_>) -> Result<OrderItem, Error> {
     })
 }
 
-fn more_keys(c: &mut Cursor<'_>, _keys: &mut Vec<OrderItem>) -> Result<(), Error> {
-    Err(c.unsupported("ORDER BY with more than one key"))
+/// The keys of `ORDER BY` or `GROUP BY`, at most `MAX_SELECT_ITEMS`.
+fn keys<T>(
+    c: &mut Cursor<'_>,
+    key: fn(&mut Cursor<'_>) -> Result<T, Error>,
+) -> Result<Vec<T>, Error> {
+    let mut keys = Vec::new();
+    loop {
+        if keys.len() == limits::MAX_SELECT_ITEMS {
+            return Err(c.limit("MAX_SELECT_ITEMS", limits::MAX_SELECT_ITEMS));
+        }
+        keys.push(key(c)?);
+        if !c.eat(",") {
+            return Ok(keys);
+        }
+    }
 }
 
 fn nulls(c: &mut Cursor<'_>) -> Result<bool, Error> {
-    Err(c.unsupported("NULLS FIRST and NULLS LAST"))
+    c.expect("nulls")?;
+    if c.eat("first") {
+        return Ok(true);
+    }
+    c.expect("last")?;
+    Ok(false)
 }
 
 fn group_by(c: &mut Cursor<'_>) -> Result<Vec<Expr>, Error> {
-    Err(c.unsupported("GROUP BY"))
+    c.expect("group")?;
+    c.expect("by")?;
+    keys(c, expression)
 }
 
 fn limit(c: &mut Cursor<'_>) -> Result<Expr, Error> {
-    Err(c.unsupported("LIMIT"))
+    c.expect("limit")?;
+    expression(c)
 }
 
 fn offset(c: &mut Cursor<'_>) -> Result<Expr, Error> {
-    Err(c.unsupported("OFFSET"))
+    c.expect("offset")?;
+    expression(c)
 }
 
 pub(crate) fn explain(c: &mut Cursor<'_>) -> Result<Statement, Error> {
-    Err(c.unsupported("EXPLAIN"))
+    c.expect("explain")?;
+    if !c.is("select") {
+        return Err(c.unsupported("EXPLAIN of anything but a SELECT"));
+    }
+    Ok(Statement::Explain(Box::new(select(c)?)))
 }

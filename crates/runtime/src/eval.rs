@@ -5,6 +5,8 @@ use boundsdb_types::{
     BinaryOp, DataType, Error, ErrorCode, Expr, ExprKind, Row, UnaryOp, Value, Wide,
 };
 
+use crate::parameter;
+
 fn mismatch() -> Error {
     Error::new(
         ErrorCode::TypeMismatch,
@@ -12,65 +14,135 @@ fn mismatch() -> Error {
     )
 }
 
-fn unsupported(what: &str) -> Error {
-    let message = format!("{what} is not supported");
-    Error::new(ErrorCode::Unsupported, message)
-}
-
 /// The value of a bound expression for one row.
-#[allow(
-    clippy::only_used_in_recursion,
-    reason = "the parameter form is still refused"
-)]
 pub fn eval(expression: &Expr, row: Row<'_>, params: &[Value]) -> Result<Value, Error> {
     let data_type = expression.data_type;
+    let value = |of: &Expr| eval(of, row, params);
     match &expression.kind {
         ExprKind::Literal(value) => Ok(value.clone()),
         ExprKind::Field(field) => row
             .get(*field)
             .cloned()
             .ok_or_else(|| Error::new(ErrorCode::Corrupt, format!("a row lacks field {field}"))),
-        ExprKind::Unary(UnaryOp::Negate, operand) => {
-            let value = eval(operand, row, params)?;
-            if value.is_null() {
-                return Ok(value);
-            }
-            let (number, _) = value.numeric().ok_or_else(mismatch)?;
-            Value::from_wide(Wide::product(number, -1), data_type)
+        ExprKind::Parameter(number) => parameter(params, *number, data_type),
+        ExprKind::Unary(UnaryOp::Negate, operand) => negate(value(operand)?, data_type),
+        ExprKind::Unary(UnaryOp::Not, operand) => {
+            Ok(boolean(truth(&value(operand)?).map(|found| !found)))
         }
-        ExprKind::Unary(UnaryOp::Not, _) => Err(unsupported("NOT")),
-        ExprKind::Binary(BinaryOp::And | BinaryOp::Or, ..) => Err(unsupported("AND and OR")),
-        ExprKind::Binary(op, left, right) => {
-            let left = eval(left, row, params)?;
-            let right = eval(right, row, params)?;
-            if left.is_null() || right.is_null() {
-                Ok(Value::Null)
-            } else if op.is_arithmetic() {
-                arithmetic(*op, &left, &right, data_type)
-            } else {
-                let order = left.compare(&right).ok_or_else(mismatch)?;
-                Ok(Value::Boolean(holds(*op, order)))
+        ExprKind::Binary(op @ (BinaryOp::And | BinaryOp::Or), left, right) => {
+            // The value of one operand that decides alone.
+            let decides = *op == BinaryOp::Or;
+            let left = truth(&value(left)?);
+            if left == Some(decides) {
+                return Ok(Value::Boolean(decides));
             }
+            let right = truth(&value(right)?);
+            Ok(match right == Some(decides) {
+                true => Value::Boolean(decides),
+                false => boolean(left.and(right).map(|_| !decides)),
+            })
         }
+        ExprKind::Binary(op, left, right) => binary(*op, value(left)?, value(right)?, data_type),
         ExprKind::Case { arms, otherwise } => {
             for (when, then) in arms {
-                if eval(when, row, params)? == Value::Boolean(true) {
-                    return eval(then, row, params)?.widen(data_type);
+                if value(when)? == Value::Boolean(true) {
+                    return value(then)?.widen(data_type);
                 }
             }
             match otherwise {
-                Some(otherwise) => eval(otherwise, row, params)?.widen(data_type),
+                Some(otherwise) => value(otherwise)?.widen(data_type),
                 None => Ok(Value::Null),
             }
         }
-        ExprKind::Parameter(_) => Err(unsupported("a parameter")),
-        ExprKind::Cast(_) => Err(unsupported("CAST")),
-        ExprKind::Coalesce(_) => Err(unsupported("COALESCE")),
-        ExprKind::NullIf(..) => Err(unsupported("NULLIF")),
-        ExprKind::In(..) => Err(unsupported("IN")),
-        ExprKind::IsNull { .. } => Err(unsupported("IS NULL")),
-        ExprKind::Between { .. } => Err(unsupported("BETWEEN")),
+        ExprKind::Cast(operand) => value(operand)?.cast(data_type),
+        ExprKind::Coalesce(items) => {
+            for item in items {
+                let found = value(item)?;
+                if !found.is_null() {
+                    return found.widen(data_type);
+                }
+            }
+            Ok(Value::Null)
+        }
+        ExprKind::NullIf(first, second) => {
+            let (first, second) = (value(first)?, value(second)?);
+            Ok(match first.compare(&second) {
+                Some(Ordering::Equal) => Value::Null,
+                _ => first,
+            })
+        }
+        ExprKind::In(operand, items) => in_list(operand, items, row, params),
+        ExprKind::IsNull { negated, operand } => {
+            Ok(Value::Boolean(value(operand)?.is_null() != *negated))
+        }
+        ExprKind::Between {
+            negated,
+            operand,
+            low,
+            high,
+        } => {
+            let (operand, low, high) = (value(operand)?, value(low)?, value(high)?);
+            Ok(between(&operand, &low, &high, *negated))
+        }
     }
+}
+
+fn truth(value: &Value) -> Option<bool> {
+    match value {
+        &Value::Boolean(found) => Some(found),
+        _ => None,
+    }
+}
+
+/// A truth value, where unknown is `NULL`.
+fn boolean(value: Option<bool>) -> Value {
+    value.map_or(Value::Null, Value::Boolean)
+}
+
+fn negate(value: Value, data_type: DataType) -> Result<Value, Error> {
+    if value.is_null() {
+        return Ok(value);
+    }
+    let (number, _) = value.numeric().ok_or_else(mismatch)?;
+    Value::from_wide(Wide::product(number, -1), data_type)
+}
+
+fn binary(op: BinaryOp, left: Value, right: Value, data_type: DataType) -> Result<Value, Error> {
+    if left.is_null() || right.is_null() {
+        Ok(Value::Null)
+    } else if op.is_arithmetic() {
+        arithmetic(op, &left, &right, data_type)
+    } else {
+        let order = left.compare(&right).ok_or_else(mismatch)?;
+        Ok(Value::Boolean(holds(op, order)))
+    }
+}
+
+/// True when an item equals the operand, else unknown when a `NULL` was met.
+fn in_list(operand: &Expr, items: &[Expr], row: Row<'_>, params: &[Value]) -> Result<Value, Error> {
+    let operand = eval(operand, row, params)?;
+    let mut found = Some(false);
+    for item in items {
+        let item = eval(item, row, params)?;
+        match operand.compare(&item) {
+            Some(Ordering::Equal) => found = Some(true),
+            Some(_) => {}
+            None if found == Some(false) => found = None,
+            None => {}
+        }
+    }
+    Ok(boolean(found))
+}
+
+/// `low <= operand AND operand <= high`, or its negation.
+fn between(operand: &Value, low: &Value, high: &Value, negated: bool) -> Value {
+    let above = operand.compare(low).map(Ordering::is_ge);
+    let below = operand.compare(high).map(Ordering::is_le);
+    let within = match (above, below) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        _ => above.and(below),
+    };
+    boolean(within.map(|within| within != negated))
 }
 
 fn holds(op: BinaryOp, order: Ordering) -> bool {

@@ -5,6 +5,7 @@ use boundsdb_types::value::{MAX_DECIMAL_DIGITS, pow10};
 use boundsdb_types::{AggregateFunction, BinaryOp, Error, ErrorCode, UnaryOp, Value};
 
 use crate::ast::{Expr, ExprKind};
+use crate::create::data_type;
 use crate::cursor::Cursor;
 use crate::lexer::TokenKind;
 
@@ -17,6 +18,9 @@ const COMPARISONS: [(&str, BinaryOp); 7] = [
     (">", BinaryOp::Greater),
     (">=", BinaryOp::GreaterEqual),
 ];
+
+/// The words that can follow the operand of a predicate.
+const PREDICATES: [&str; 5] = ["is", "between", "in", "like", "not"];
 
 type Parsed = Result<Box<Expr>, Box<Error>>;
 
@@ -39,17 +43,21 @@ fn node(c: &mut Cursor<'_>, kind: ExprKind, start: usize) -> Parsed {
 }
 
 fn disjunction(c: &mut Cursor<'_>) -> Parsed {
-    let left = conjunction(c)?;
-    if c.is("or") {
-        return or(c);
+    let start = c.start();
+    let mut left = conjunction(c)?;
+    while c.eat("or") {
+        let right = conjunction(c)?;
+        left = binary(c, BinaryOp::Or, left, right, start)?;
     }
     Ok(left)
 }
 
 fn conjunction(c: &mut Cursor<'_>) -> Parsed {
-    let left = negation(c)?;
-    if c.is("and") {
-        return and(c);
+    let start = c.start();
+    let mut left = negation(c)?;
+    while c.eat("and") {
+        let right = negation(c)?;
+        left = binary(c, BinaryOp::And, left, right, start)?;
     }
     Ok(left)
 }
@@ -64,11 +72,8 @@ fn negation(c: &mut Cursor<'_>) -> Parsed {
 fn comparison(c: &mut Cursor<'_>) -> Parsed {
     let start = c.start();
     let left = additive(c)?;
-    if ["is", "between", "in", "like", "not"]
-        .iter()
-        .any(|k| c.is(k))
-    {
-        return predicate(c);
+    if PREDICATES.iter().any(|k| c.is(k)) {
+        return predicate(c, left, start);
     }
     let Some(&(_, op)) = COMPARISONS.iter().find(|(symbol, _)| c.is(symbol)) else {
         return Ok(left);
@@ -161,10 +166,11 @@ fn number(c: &mut Cursor<'_>, start: usize, sign: &str) -> Parsed {
     let value = match c.kind() {
         TokenKind::Decimal => {
             let (whole, fraction) = text.split_once('.').expect("a decimal has a point");
-            let scale = u8::try_from(fraction.len())
-                .ok()
-                .filter(|&scale| scale <= MAX_DECIMAL_DIGITS)
-                .ok_or_else(|| overflow(c))?;
+            let digits = usize::from(MAX_DECIMAL_DIGITS);
+            if fraction.len() > digits {
+                return Err(c.unsupported("more than 38 fraction digits").into());
+            }
+            let scale = fraction.len() as u8;
             let unscaled: i128 = format!("{whole}{fraction}")
                 .parse()
                 .map_err(|_| overflow(c))?;
@@ -303,60 +309,152 @@ fn sum(c: &mut Cursor<'_>) -> Parsed {
     let start = c.start();
     c.expect("sum")?;
     c.expect("(")?;
-    if c.is("distinct") {
-        return Err(c.unsupported("DISTINCT").into());
-    }
-    let argument = nested(c)?;
-    aggregate(c, AggregateFunction::Sum, Some(argument), start)
+    argument(c, AggregateFunction::Sum, start)
 }
 
 fn count(c: &mut Cursor<'_>) -> Parsed {
     let start = c.start();
     c.expect("count")?;
     c.expect("(")?;
-    if !c.eat("*") {
-        return count_expression(c);
+    if c.eat("*") {
+        return aggregate(c, AggregateFunction::Count, None, start);
     }
-    aggregate(c, AggregateFunction::Count, None, start)
+    argument(c, AggregateFunction::Count, start)
 }
 
-fn count_expression(c: &mut Cursor<'_>) -> Parsed {
-    Err(c.unsupported("COUNT of an expression").into())
+/// The one argument of `COUNT`, `SUM`, `MIN` or `MAX`, and what closes it.
+fn argument(c: &mut Cursor<'_>, function: AggregateFunction, start: usize) -> Parsed {
+    if c.is("distinct") {
+        return Err(c.unsupported("DISTINCT").into());
+    }
+    let argument = nested(c)?;
+    aggregate(c, function, Some(argument), start)
 }
 
 fn extremum(c: &mut Cursor<'_>) -> Parsed {
-    Err(c.unsupported("MIN and MAX").into())
+    let start = c.start();
+    let function = match c.eat("min") {
+        true => AggregateFunction::Min,
+        false => {
+            c.expect("max")?;
+            AggregateFunction::Max
+        }
+    };
+    c.expect("(")?;
+    argument(c, function, start)
+}
+
+/// Expressions between parentheses, one or more; the list opens at `(`.
+fn list(c: &mut Cursor<'_>) -> Result<Vec<Expr>, Box<Error>> {
+    c.expect("(")?;
+    let mut items = Vec::new();
+    loop {
+        items.push(*nested(c)?);
+        if !c.eat(",") {
+            c.expect(")")?;
+            return Ok(items);
+        }
+    }
 }
 
 fn coalesce(c: &mut Cursor<'_>) -> Parsed {
-    Err(c.unsupported("COALESCE").into())
+    let start = c.start();
+    c.expect("coalesce")?;
+    let items = list(c)?;
+    node(c, ExprKind::Coalesce(items), start)
 }
 
 fn nullif(c: &mut Cursor<'_>) -> Parsed {
-    Err(c.unsupported("NULLIF").into())
+    let start = c.start();
+    c.expect("nullif")?;
+    c.expect("(")?;
+    let first = nested(c)?;
+    c.expect(",")?;
+    let second = nested(c)?;
+    c.expect(")")?;
+    node(c, ExprKind::NullIf(first, second), start)
 }
 
 fn cast(c: &mut Cursor<'_>) -> Parsed {
-    Err(c.unsupported("CAST").into())
+    let start = c.start();
+    c.expect("cast")?;
+    c.expect("(")?;
+    let operand = nested(c)?;
+    c.expect("as")?;
+    let data_type = data_type(c)?;
+    c.expect(")")?;
+    node(c, ExprKind::Cast { operand, data_type }, start)
 }
 
 fn parameter(c: &mut Cursor<'_>) -> Parsed {
-    Err(c.unsupported("a parameter").into())
-}
-
-fn or(c: &mut Cursor<'_>) -> Parsed {
-    Err(c.unsupported("OR").into())
-}
-
-fn and(c: &mut Cursor<'_>) -> Parsed {
-    Err(c.unsupported("AND").into())
+    let start = c.start();
+    let number = c.parameter()?;
+    node(c, ExprKind::Parameter(number), start)
 }
 
 fn not(c: &mut Cursor<'_>) -> Parsed {
-    Err(c.unsupported("NOT").into())
+    let start = c.start();
+    c.expect("not")?;
+    c.enter()?;
+    let operand = negation(c)?;
+    c.leave();
+    let op = UnaryOp::Not;
+    node(c, ExprKind::Unary { op, operand }, start)
 }
 
-/// `IS NULL`, `BETWEEN` and `IN`, each possibly negated.
-fn predicate(c: &mut Cursor<'_>) -> Parsed {
-    Err(c.unsupported("this predicate").into())
+/// `IS NULL`, `BETWEEN` and `IN`, the last two possibly negated. Predicates and
+/// comparisons do not chain.
+fn predicate(c: &mut Cursor<'_>, operand: Box<Expr>, start: usize) -> Parsed {
+    let negated = c.eat("not");
+    let expr = if !negated && c.eat("is") {
+        is_null(c, operand, start)?
+    } else if c.eat("between") {
+        between(c, negated, operand, start)?
+    } else if c.eat("in") {
+        in_list(c, negated, operand, start)?
+    } else if c.is("like") {
+        return Err(c.unsupported("LIKE").into());
+    } else {
+        return Err(c.syntax("expected BETWEEN or IN").into());
+    };
+    let chained = COMPARISONS.iter().any(|(symbol, _)| c.is(symbol));
+    if chained || PREDICATES.iter().any(|k| c.is(k)) {
+        return Err(c.syntax("predicates do not chain").into());
+    }
+    Ok(expr)
+}
+
+fn is_null(c: &mut Cursor<'_>, operand: Box<Expr>, start: usize) -> Parsed {
+    let negated = c.eat("not");
+    if !c.is("null") {
+        return Err(c.unsupported("IS with anything but NULL").into());
+    }
+    c.advance();
+    node(c, ExprKind::IsNull { negated, operand }, start)
+}
+
+fn between(c: &mut Cursor<'_>, negated: bool, operand: Box<Expr>, start: usize) -> Parsed {
+    let low = additive(c)?;
+    c.expect("and")?;
+    let high = additive(c)?;
+    let kind = ExprKind::Between {
+        negated,
+        operand,
+        low,
+        high,
+    };
+    node(c, kind, start)
+}
+
+fn in_list(c: &mut Cursor<'_>, negated: bool, operand: Box<Expr>, start: usize) -> Parsed {
+    if c.is("(") && c.next_is("select") {
+        return Err(c.unsupported("a subquery").into());
+    }
+    let items = list(c)?;
+    let kind = ExprKind::In {
+        negated,
+        operand,
+        items,
+    };
+    node(c, kind, start)
 }
