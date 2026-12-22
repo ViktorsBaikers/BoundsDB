@@ -1,0 +1,164 @@
+//! Name and type resolution, the plan and comparison binding.
+
+mod compare;
+mod ddl;
+mod expr;
+mod insert;
+pub mod plan;
+mod select;
+
+use boundsdb_catalog::Catalog;
+use boundsdb_syntax::Parsed;
+use boundsdb_syntax::ast::Statement;
+use boundsdb_types::{Error, ErrorCode, Span};
+pub use compare::{ComparisonPlan, bind_comparison};
+pub use plan::{Aggregate, InsertPlan, Plan, QueryPlan, Reference, SortKey, explain, references};
+
+fn at(code: ErrorCode, message: impl Into<String>, span: Span) -> Error {
+    let mut error = Error::new(code, message);
+    error.span = Some(span);
+    error
+}
+
+fn unsupported(what: &str, span: Span) -> Error {
+    at(
+        ErrorCode::Unsupported,
+        format!("{what} is not supported"),
+        span,
+    )
+}
+
+/// Resolves a statement against the catalog that it will run on.
+pub fn bind(parsed: &Parsed, catalog: &Catalog) -> Result<Plan, Error> {
+    let span = parsed.span;
+    Ok(match &parsed.statement {
+        Statement::CreateTable(create) => Plan::Change(ddl::create_table(create, catalog)?),
+        Statement::DropTable { table } => Plan::Change(ddl::drop_table(table, catalog)?),
+        Statement::RenameTable { table, to } => {
+            Plan::Change(ddl::rename_table(table, to, catalog)?)
+        }
+        Statement::RenameColumn { table, column, to } => {
+            Plan::Change(ddl::rename_column(table, column, to, catalog)?)
+        }
+        Statement::DropColumn { table, column } => {
+            Plan::Change(ddl::drop_column(table, column, catalog)?)
+        }
+        Statement::ShowTables => ddl::show_tables(span)?,
+        Statement::Describe { table } => ddl::describe(table, catalog)?,
+        Statement::Explain(query) => Plan::Explain(Box::new(select::bind_select(query, catalog)?)),
+        Statement::Select(query) => Plan::Query(Box::new(select::bind_select(query, catalog)?)),
+        Statement::Insert(statement) => Plan::Insert(insert::bind_insert(statement, catalog)?),
+        Statement::Begin { id } => Plan::Begin(*id),
+        Statement::Commit => Plan::Commit,
+        Statement::Rollback => Plan::Rollback,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use boundsdb_syntax::parse_statement;
+    use boundsdb_types::limits::MAX_STATEMENT_BYTES;
+
+    use super::*;
+
+    /// `CASE` with an operand of `length` bytes, which every arm copies.
+    fn case(length: usize, arms: usize, then: &str, last: &str) -> String {
+        let operand = "x".repeat(length);
+        let rest = format!(" WHEN '' THEN {then}").repeat(arms - 1);
+        format!("CASE '{operand}'{rest} WHEN '{last}' THEN {then} END")
+    }
+
+    fn run(sql: &str, catalog: &Catalog) -> Result<Plan, Error> {
+        bind(&parse_statement(sql).unwrap(), catalog)
+    }
+
+    fn refused<T: std::fmt::Debug>(result: Result<T, Error>) {
+        let error = result.unwrap_err();
+        assert_eq!(
+            (error.code, error.detail("limit")),
+            (ErrorCode::LimitExceeded, Some("MAX_STATEMENT_BYTES")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn literal_bytes_are_bounded_before_copies() {
+        let mut catalog = Catalog::default();
+        let create = run("CREATE TABLE t (a BIGINT)", &catalog).unwrap();
+        let Plan::Change(create) = create else {
+            panic!("{create:?}");
+        };
+        catalog.apply(&create).unwrap();
+        let catalog = &catalog;
+        assert_eq!(2048 * 512, MAX_STATEMENT_BYTES);
+
+        let select = |expr: String| run(&format!("SELECT {expr} FROM t"), catalog);
+        select(case(2048, 512, "1", "")).unwrap();
+        refused(select(case(2048, 512, "1", "y")));
+
+        // Refused at the copy of the second arm, before the others are made.
+        let big = case(1_000_000, 1020, "1", "");
+        let sql = format!("SELECT {big} FROM t");
+        let second = sql.match_indices("WHEN ''").nth(1).unwrap().0 + "WHEN ".len();
+        let span = run(&sql, catalog).unwrap_err().span.unwrap();
+        assert_eq!(span.start, second as u64);
+        refused(select(big.clone()));
+        refused(run(&format!("INSERT INTO t VALUES ({big})"), catalog));
+        let check = format!("CREATE TABLE u (a BIGINT CHECK ({big} = 1))");
+        refused(run(&check, catalog));
+
+        let half = case(2048, 256, "1", "");
+        select(format!("{half}, {half}")).unwrap();
+        refused(select(format!("{half}, {}", case(2048, 256, "1", "y"))));
+        let filtered = |last| {
+            let filter = case(2048, 256, "1", last);
+            run(&format!("SELECT {half} FROM t WHERE {filter} = 1"), catalog)
+        };
+        filtered("").unwrap();
+        refused(filtered("y"));
+
+        // A sort key copies the output that it names.
+        let ordered = |length| {
+            let key = case(length, 512, "1", "");
+            run(&format!("SELECT {key} AS k FROM t ORDER BY k"), catalog)
+        };
+        ordered(1024).unwrap();
+        refused(ordered(1025));
+
+        let compare = |filter| bind_comparison(catalog, "t", &half, &half, Some(filter));
+        // A filter is applied or refused as such, never dropped.
+        match compare("'' = ''") {
+            Ok(plan) => assert!(plan.query.filter.is_some()),
+            Err(error) => assert_eq!(error.code, ErrorCode::Unsupported, "{error}"),
+        }
+        refused(compare("'y' = ''"));
+
+        // The total is one for the whole statement: each value or CHECK alone fits.
+        let over = case(2048, 256, "1", "y");
+        let insert = |values: &str| run(&format!("INSERT INTO t VALUES {values}"), catalog);
+        insert(&format!("({over})")).unwrap();
+        refused(insert(&format!("({over}), ({over})")));
+        let check = format!("CHECK ({over} = 1)");
+        let create = |checks: &str| run(&format!("CREATE TABLE u (a BIGINT {checks})"), catalog);
+        create(&check).unwrap();
+        refused(create(&format!("{check} {check}")));
+
+        // The stored arms have no spare capacity.
+        let Ok(Plan::Query(plan)) = select(case(1, 5, "1", "")) else {
+            panic!("the CASE binds");
+        };
+        let boundsdb_types::ExprKind::Case { arms, .. } = &plan.outputs[0].kind else {
+            panic!("{:?}", plan.outputs[0]);
+        };
+        assert_eq!((arms.len(), arms.capacity()), (5, 5));
+
+        // BYTES count as TEXT does.
+        let bytes = |last: &str| {
+            let operand = "00".repeat(2048);
+            let arms = " WHEN X'' THEN 1".repeat(511);
+            select(format!("CASE X'{operand}'{arms} WHEN X'{last}' THEN 1 END"))
+        };
+        bytes("").unwrap();
+        refused(bytes("00"));
+    }
+}

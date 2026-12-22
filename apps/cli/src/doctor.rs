@@ -1,11 +1,17 @@
 use std::path::Path;
 
-use boundsdb::{Database, Error, Notice};
+use boundsdb::{Database, Error, Notice, TransactionId};
 
 use crate::json::Json;
 
-pub fn run(path: &Path) -> Result<(), Error> {
-    let health = Database::open(path)?.health();
+/// The health of a database and, with `id`, whether it holds that identity.
+pub fn run(path: &Path, id: Option<&str>) -> Result<(), Error> {
+    let id = id.map(str::parse::<TransactionId>).transpose()?;
+    let database = Database::open(path)?;
+    let found = id
+        .map(|id| Ok::<_, Error>((id, database.transaction_status(id)?)))
+        .transpose()?;
+    let health = database.health();
     let notice = |notice: &Notice| {
         Json::Object(vec![
             ("kind", Json::text(notice.kind.as_str())),
@@ -15,7 +21,7 @@ pub fn run(path: &Path) -> Result<(), Error> {
             ("length", Json::text(notice.length)),
         ])
     };
-    crate::emit(Json::Object(vec![
+    let mut fields = vec![
         ("schema", Json::text("boundsdb.doctor/1")),
         ("status", Json::text("ok")),
         ("database", Json::text(health.database)),
@@ -31,5 +37,17 @@ pub fn run(path: &Path) -> Result<(), Error> {
             "notices",
             Json::Array(health.notices.iter().map(notice).collect()),
         ),
-    ]))
+    ];
+    if let Some((id, revision)) = found {
+        let mut transaction = vec![("id", Json::text(id))];
+        match revision {
+            Some(revision) => {
+                transaction.push(("status", Json::text("committed")));
+                transaction.push(("revision", Json::text(revision)));
+            }
+            None => transaction.push(("status", Json::text("not_committed"))),
+        }
+        fields.push(("transaction", Json::Object(transaction)));
+    }
+    crate::emit(Json::Object(fields))
 }

@@ -10,6 +10,9 @@ pub trait Vfs: Send + Sync {
     fn create_dir(&self, path: &Path) -> io::Result<()>;
     /// Creates a file for reading and writing; fails if the name exists.
     fn create(&self, path: &Path) -> io::Result<Box<dyn VfsFile>>;
+    /// `create`, on Unix with mode 0600 from the start, so that a copy is never
+    /// open to more users than the file that it replaces.
+    fn create_private(&self, path: &Path) -> io::Result<Box<dyn VfsFile>>;
     /// Opens an existing regular file for reading and writing. Anything else,
     /// a symbolic link included, is `InvalidData`.
     fn open(&self, path: &Path) -> io::Result<Box<dyn VfsFile>>;
@@ -31,6 +34,10 @@ pub trait VfsFile: Send + Sync {
     fn write_at(&self, data: &[u8], offset: u64) -> io::Result<()>;
     fn sync(&self) -> io::Result<()>;
     fn truncate(&self, length: u64) -> io::Result<()>;
+    /// Takes the mode of the file at `path`, and its owner and group as far as
+    /// permitted, so that replacing it locks nobody out. The group bits are cut
+    /// to the bits for others when the group cannot be kept.
+    fn keep_owner_and_mode(&self, path: &Path) -> io::Result<()>;
 }
 
 pub struct StdVfs;
@@ -52,6 +59,14 @@ impl Vfs for StdVfs {
 
     fn create(&self, path: &Path) -> io::Result<Box<dyn VfsFile>> {
         Ok(Box::new(read_write().create_new(true).open(path)?))
+    }
+
+    fn create_private(&self, path: &Path) -> io::Result<Box<dyn VfsFile>> {
+        let mut options = read_write();
+        options.create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        Ok(Box::new(options.open(path)?))
     }
 
     fn open(&self, path: &Path) -> io::Result<Box<dyn VfsFile>> {
@@ -175,4 +190,52 @@ impl VfsFile for File {
     fn truncate(&self, length: u64) -> io::Result<()> {
         self.set_len(length)
     }
+
+    #[cfg(unix)]
+    fn keep_owner_and_mode(&self, path: &Path) -> io::Result<()> {
+        keep_owner_and_mode_with(self, path, |file, uid, gid| {
+            std::os::unix::fs::fchown(file, uid, gid)
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn keep_owner_and_mode(&self, _: &Path) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+pub(crate) type Chown = fn(&File, Option<u32>, Option<u32>) -> io::Result<()>;
+
+/// `chown` is a parameter so that a test can refuse it without a second user.
+#[cfg(unix)]
+pub(crate) fn keep_owner_and_mode_with(file: &File, path: &Path, chown: Chown) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (old, new) = (fs::symlink_metadata(path)?, file.metadata()?);
+    if !old.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    // Through the handle, so that no link can redirect either change.
+    let uid = (old.uid() != new.uid()).then_some(old.uid());
+    let gid = (old.gid() != new.gid()).then_some(old.gid());
+    // Apart, so that a refused owner does not lose the group; a refusal must not stop an open.
+    let set = |uid, gid| {
+        use io::ErrorKind::{InvalidInput, PermissionDenied};
+        match chown(file, uid, gid) {
+            // InvalidInput (EINVAL): the user namespace of a container does not map that ID.
+            Err(e) if matches!(e.kind(), PermissionDenied | InvalidInput) => Ok(false),
+            result => result.map(|()| true),
+        }
+    };
+    // Until the group is the old one, it gets no more than everyone does.
+    let cut = old.mode() & (!0o070 | (old.mode() & 0o007) << 3);
+    file.set_permissions(fs::Permissions::from_mode(cut))?;
+    if set(None, gid)? || gid.is_none() {
+        file.set_permissions(old.permissions())?;
+    }
+    // Last: a process that has given the file away may no longer set its mode.
+    set(uid, None).map(drop)
 }

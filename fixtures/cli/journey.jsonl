@@ -1,0 +1,13 @@
+{"schema":"boundsdb.init/1","database":"@database","format":"1.0","revision":"0"}
+{"schema":"boundsdb.sql/1","statement":1,"kind":"begin","transaction":"@tx1","revision":"0","implicit":true}
+{"schema":"boundsdb.sql/1","statement":1,"kind":"write","rows":"0"}
+{"schema":"boundsdb.sql/1","statement":1,"kind":"commit","transaction":"@tx1","revision":"1","rows":"0"}
+{"schema":"boundsdb.sql/1","statement":2,"kind":"begin","transaction":"@tx2","revision":"1","implicit":false}
+{"schema":"boundsdb.sql/1","statement":3,"kind":"write","rows":"3"}
+{"schema":"boundsdb.sql/1","statement":4,"kind":"commit","transaction":"@tx2","revision":"2","rows":"3"}
+{"schema":"boundsdb.sql/1","statement":5,"kind":"rows","revision":"2","uncommitted":false,"columns":[{"name":"class","type":"TEXT"},{"name":"units","type":"BIGINT"}],"rows":[["H","180"],["L","220"],["M","600"]]}
+{"schema":"boundsdb.sql/1","statement":6,"kind":"rows","revision":"2","uncommitted":false,"columns":[{"name":"baseline","type":"HUGEINT"},{"name":"candidate","type":"HUGEINT"}],"rows":[["2000","2500"]]}
+{"schema":"boundsdb.compare/1","table":"usage","revision":"2","type":"HUGEINT","baseline":"2000","candidate":"2500","difference":"500"}
+{"schema":"boundsdb.sql/1","statement":1,"kind":"rows","revision":"2","uncommitted":false,"columns":[{"name":"class","type":"TEXT"},{"name":"units","type":"BIGINT"}],"rows":[["H","180"],["L","220"],["M","600"]]}
+{"schema":"boundsdb.sql/1","statement":2,"kind":"rows","revision":"2","uncommitted":false,"columns":[{"name":"baseline","type":"HUGEINT"},{"name":"candidate","type":"HUGEINT"}],"rows":[["2000","2500"]]}
+{"schema":"boundsdb.compare/1","table":"usage","revision":"2","type":"HUGEINT","baseline":"2000","candidate":"2500","difference":"500"}

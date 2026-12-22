@@ -1,0 +1,541 @@
+use std::cmp::Ordering;
+use std::fmt;
+
+use crate::limits::MAX_VALUE_BYTES;
+use crate::{Error, ErrorCode, FieldId, Wide};
+
+pub const MAX_DECIMAL_DIGITS: u8 = 38;
+/// Days from 1970-01-01 of 0001-01-01 and 9999-12-31.
+pub const MIN_DATE: i32 = -719_162;
+pub const MAX_DATE: i32 = 2_932_896;
+const DAY: i64 = 86_400_000_000;
+pub const MIN_TIMESTAMP: i64 = MIN_DATE as i64 * DAY;
+pub const MAX_TIMESTAMP: i64 = (MAX_DATE as i64 + 1) * DAY - 1;
+
+/// `10^digits` for at most 38 digits.
+pub fn pow10(digits: u8) -> i128 {
+    10i128.pow(u32::from(digits))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DataType {
+    Boolean,
+    SmallInt,
+    Integer,
+    BigInt,
+    HugeInt,
+    Decimal { precision: u8, scale: u8 },
+    Text,
+    Bytes,
+    Date,
+    Timestamp,
+}
+
+impl DataType {
+    pub fn is_integer(self) -> bool {
+        matches!(
+            self,
+            DataType::SmallInt | DataType::Integer | DataType::BigInt | DataType::HugeInt
+        )
+    }
+
+    pub fn is_numeric(self) -> bool {
+        self.is_integer() || matches!(self, DataType::Decimal { .. })
+    }
+
+    /// Digits after the point; zero for every type but `DECIMAL`.
+    pub fn scale(self) -> u8 {
+        match self {
+            DataType::Decimal { scale, .. } => scale,
+            _ => 0,
+        }
+    }
+
+    /// The `code, precision, scale` bytes of a stored type.
+    pub fn code(self) -> [u8; 3] {
+        match self {
+            DataType::Boolean => [1, 0, 0],
+            DataType::SmallInt => [2, 0, 0],
+            DataType::Integer => [3, 0, 0],
+            DataType::BigInt => [4, 0, 0],
+            DataType::HugeInt => [5, 0, 0],
+            DataType::Decimal { precision, scale } => [6, precision, scale],
+            DataType::Text => [7, 0, 0],
+            DataType::Bytes => [8, 0, 0],
+            DataType::Date => [9, 0, 0],
+            DataType::Timestamp => [10, 0, 0],
+        }
+    }
+
+    pub fn from_code(code: [u8; 3]) -> Option<DataType> {
+        Some(match code {
+            [1, 0, 0] => DataType::Boolean,
+            [2, 0, 0] => DataType::SmallInt,
+            [3, 0, 0] => DataType::Integer,
+            [4, 0, 0] => DataType::BigInt,
+            [5, 0, 0] => DataType::HugeInt,
+            [6, precision, scale]
+                if (1..=MAX_DECIMAL_DIGITS).contains(&precision) && scale <= precision =>
+            {
+                DataType::Decimal { precision, scale }
+            }
+            [7, 0, 0] => DataType::Text,
+            [8, 0, 0] => DataType::Bytes,
+            [9, 0, 0] => DataType::Date,
+            [10, 0, 0] => DataType::Timestamp,
+            _ => return None,
+        })
+    }
+}
+
+impl fmt::Display for DataType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            DataType::Boolean => "BOOLEAN",
+            DataType::SmallInt => "SMALLINT",
+            DataType::Integer => "INTEGER",
+            DataType::BigInt => "BIGINT",
+            DataType::HugeInt => "HUGEINT",
+            DataType::Decimal { precision, scale } => {
+                return write!(f, "DECIMAL({precision},{scale})");
+            }
+            DataType::Text => "TEXT",
+            DataType::Bytes => "BYTES",
+            DataType::Date => "DATE",
+            DataType::Timestamp => "TIMESTAMP",
+        })
+    }
+}
+
+/// One stored or computed value. The derived order is meaningful only between
+/// values of one column; `compare` orders numbers of different types.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum Value {
+    Null,
+    Boolean(bool),
+    SmallInt(i16),
+    Integer(i32),
+    BigInt(i64),
+    HugeInt(i128),
+    Decimal {
+        unscaled: i128,
+        scale: u8,
+    },
+    Text(String),
+    Bytes(Vec<u8>),
+    /// Days from 1970-01-01.
+    Date(i32),
+    /// Microseconds from 1970-01-01, without a zone.
+    Timestamp(i64),
+}
+
+impl Value {
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+
+    /// The type of the value; a decimal gets the widest precision.
+    pub fn data_type(&self) -> Option<DataType> {
+        Some(match *self {
+            Value::Null => return None,
+            Value::Boolean(_) => DataType::Boolean,
+            Value::SmallInt(_) => DataType::SmallInt,
+            Value::Integer(_) => DataType::Integer,
+            Value::BigInt(_) => DataType::BigInt,
+            Value::HugeInt(_) => DataType::HugeInt,
+            Value::Decimal { scale, .. } => DataType::Decimal {
+                precision: MAX_DECIMAL_DIGITS,
+                scale,
+            },
+            Value::Text(_) => DataType::Text,
+            Value::Bytes(_) => DataType::Bytes,
+            Value::Date(_) => DataType::Date,
+            Value::Timestamp(_) => DataType::Timestamp,
+        })
+    }
+
+    /// Whether a column of `data_type` can hold the value as it is. The length
+    /// of `TEXT` and `BYTES` is checked where rows are stored.
+    pub fn fits(&self, data_type: DataType) -> bool {
+        match (self, data_type) {
+            (Value::Null, _) => true,
+            (
+                &Value::Decimal { unscaled, scale },
+                DataType::Decimal {
+                    precision,
+                    scale: wanted,
+                },
+            ) => scale == wanted && unscaled.unsigned_abs() < pow10(precision) as u128,
+            (Value::Decimal { .. }, _) => false,
+            (&Value::Date(days), DataType::Date) => (MIN_DATE..=MAX_DATE).contains(&days),
+            (&Value::Timestamp(micros), DataType::Timestamp) => {
+                (MIN_TIMESTAMP..=MAX_TIMESTAMP).contains(&micros)
+            }
+            _ => self.data_type() == Some(data_type),
+        }
+    }
+
+    /// The unscaled number and its scale.
+    pub fn numeric(&self) -> Option<(i128, u8)> {
+        Some(match *self {
+            Value::SmallInt(v) => (v.into(), 0),
+            Value::Integer(v) => (v.into(), 0),
+            Value::BigInt(v) => (v.into(), 0),
+            Value::HugeInt(v) => (v, 0),
+            Value::Decimal { unscaled, scale } => (unscaled, scale),
+            _ => return None,
+        })
+    }
+
+    /// An exact number at the scale of `data_type`, checked against its range.
+    pub fn from_wide(number: Wide, data_type: DataType) -> Result<Value, Error> {
+        let overflow = || {
+            let message = format!("the value does not fit {data_type}");
+            Error::new(ErrorCode::ArithmeticOverflow, message)
+        };
+        let number = number.to_i128().ok_or_else(overflow)?;
+        Ok(match data_type {
+            DataType::SmallInt => Value::SmallInt(number.try_into().map_err(|_| overflow())?),
+            DataType::Integer => Value::Integer(number.try_into().map_err(|_| overflow())?),
+            DataType::BigInt => Value::BigInt(number.try_into().map_err(|_| overflow())?),
+            DataType::HugeInt => Value::HugeInt(number),
+            DataType::Decimal { precision, scale }
+                if number.unsigned_abs() < pow10(precision) as u128 =>
+            {
+                Value::Decimal {
+                    unscaled: number,
+                    scale,
+                }
+            }
+            _ => return Err(overflow()),
+        })
+    }
+
+    /// Converts a number to a numeric type without loss, or keeps a value that
+    /// already has the type.
+    pub fn widen(self, data_type: DataType) -> Result<Value, Error> {
+        if self.fits(data_type) {
+            return Ok(self);
+        }
+        match self.numeric() {
+            Some((unscaled, scale)) if data_type.is_numeric() && scale <= data_type.scale() => {
+                let raised = Wide::product(unscaled, pow10(data_type.scale() - scale));
+                Value::from_wide(raised, data_type)
+            }
+            _ => Err(Error::new(
+                ErrorCode::TypeMismatch,
+                format!("a value is not a {data_type}"),
+            )),
+        }
+    }
+
+    /// `None` when either side is null or the two cannot be compared.
+    pub fn compare(&self, other: &Value) -> Option<Ordering> {
+        if let (Some((a, x)), Some((b, y))) = (self.numeric(), other.numeric()) {
+            let scale = x.max(y);
+            let at = |number, from| Wide::product(number, pow10(scale - from));
+            return Some(at(a, x).cmp(&at(b, y)));
+        }
+        let comparable = !self.is_null() && self.data_type() == other.data_type();
+        comparable.then(|| self.cmp(other))
+    }
+
+    /// The stored length: a presence byte and the bytes of the value.
+    pub fn encoded_len(&self) -> usize {
+        1 + match self {
+            Value::Null => 0,
+            Value::Boolean(_) => 1,
+            Value::SmallInt(_) => 2,
+            Value::Integer(_) | Value::Date(_) => 4,
+            Value::BigInt(_) | Value::Timestamp(_) => 8,
+            Value::HugeInt(_) | Value::Decimal { .. } => 16,
+            Value::Text(text) => 4 + text.len(),
+            Value::Bytes(bytes) => 4 + bytes.len(),
+        }
+    }
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(u8::from(!self.is_null()));
+        match self {
+            Value::Null => {}
+            Value::Boolean(v) => out.push(u8::from(*v)),
+            Value::SmallInt(v) => out.extend_from_slice(&v.to_le_bytes()),
+            Value::Integer(v) | Value::Date(v) => out.extend_from_slice(&v.to_le_bytes()),
+            Value::BigInt(v) | Value::Timestamp(v) => out.extend_from_slice(&v.to_le_bytes()),
+            Value::HugeInt(v) | Value::Decimal { unscaled: v, .. } => {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Value::Text(text) => put_bytes(out, text.as_bytes()),
+            Value::Bytes(bytes) => put_bytes(out, bytes),
+        }
+    }
+
+    /// Reads a value of `data_type`; anything it cannot hold is `CORRUPT`.
+    pub fn decode(from: &mut Reader<'_>, data_type: DataType) -> Result<Value, Error> {
+        match from.u8()? {
+            0 => return Ok(Value::Null),
+            1 => {}
+            _ => return Err(damaged("a presence byte is not 0 or 1")),
+        }
+        let value = match data_type {
+            DataType::Boolean => match from.u8()? {
+                0 => Value::Boolean(false),
+                1 => Value::Boolean(true),
+                _ => return Err(damaged("a boolean is not 0 or 1")),
+            },
+            DataType::SmallInt => Value::SmallInt(i16::from_le_bytes(from.array()?)),
+            DataType::Integer => Value::Integer(i32::from_le_bytes(from.array()?)),
+            DataType::BigInt => Value::BigInt(i64::from_le_bytes(from.array()?)),
+            DataType::HugeInt => Value::HugeInt(i128::from_le_bytes(from.array()?)),
+            DataType::Decimal { scale, .. } => Value::Decimal {
+                unscaled: i128::from_le_bytes(from.array()?),
+                scale,
+            },
+            DataType::Text => {
+                let bytes = from.bytes(MAX_VALUE_BYTES)?.to_vec();
+                Value::Text(String::from_utf8(bytes).map_err(|_| damaged("text is not UTF-8"))?)
+            }
+            DataType::Bytes => Value::Bytes(from.bytes(MAX_VALUE_BYTES)?.to_vec()),
+            DataType::Date => Value::Date(i32::from_le_bytes(from.array()?)),
+            DataType::Timestamp => Value::Timestamp(i64::from_le_bytes(from.array()?)),
+        };
+        if !value.fits(data_type) {
+            return Err(damaged("a value is outside its type"));
+        }
+        Ok(value)
+    }
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+/// The year, month and day of a count of days from 1970-01-01.
+fn civil(days: i64) -> (i64, i64, i64) {
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let of_era = shifted.rem_euclid(146_097);
+    let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year + year / 4 - year / 100);
+    let month = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * month + 2) / 5 + 1;
+    let month = if month < 10 { month + 3 } else { month - 9 };
+    (year + era * 400 + i64::from(month <= 2), month, day)
+}
+
+fn date(f: &mut fmt::Formatter<'_>, days: i64) -> fmt::Result {
+    let (year, month, day) = civil(days);
+    write!(f, "{year:04}-{month:02}-{day:02}")
+}
+
+/// The canonical text of a value.
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Null => f.write_str("NULL"),
+            Value::Boolean(v) => v.fmt(f),
+            Value::SmallInt(v) => v.fmt(f),
+            Value::Integer(v) => v.fmt(f),
+            Value::BigInt(v) => v.fmt(f),
+            Value::HugeInt(v) => v.fmt(f),
+            &Value::Decimal { unscaled, scale } => {
+                let width = usize::from(scale) + 1;
+                let mut digits = format!("{:0width$}", unscaled.unsigned_abs());
+                if scale > 0 {
+                    digits.insert(digits.len() - usize::from(scale), '.');
+                }
+                let sign = if unscaled < 0 { "-" } else { "" };
+                write!(f, "{sign}{digits}")
+            }
+            Value::Text(text) => f.write_str(text),
+            Value::Bytes(bytes) => bytes.iter().try_for_each(|b| write!(f, "{b:02x}")),
+            &Value::Date(days) => date(f, days.into()),
+            &Value::Timestamp(micros) => {
+                date(f, micros.div_euclid(DAY))?;
+                let of_day = micros.rem_euclid(DAY);
+                let seconds = of_day / 1_000_000;
+                write!(
+                    f,
+                    " {:02}:{:02}:{:02}.{:06}",
+                    seconds / 3600,
+                    seconds / 60 % 60,
+                    seconds % 60,
+                    of_day % 1_000_000
+                )
+            }
+        }
+    }
+}
+
+/// A column of a result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Column {
+    /// The name or alias.
+    pub name: String,
+    /// The type of every value in the column.
+    pub data_type: DataType,
+}
+
+/// One row: its values beside their field IDs, in ascending field ID.
+#[derive(Debug, Clone, Copy)]
+pub struct Row<'a> {
+    pub fields: &'a [FieldId],
+    pub values: &'a [Value],
+}
+
+impl<'a> Row<'a> {
+    pub fn get(&self, field: FieldId) -> Option<&'a Value> {
+        let at = self.fields.binary_search(&field).ok()?;
+        self.values.get(at)
+    }
+}
+
+fn damaged(why: &str) -> Error {
+    Error::new(ErrorCode::Corrupt, why)
+}
+
+/// A bounded reader of stored bytes. Running short is `CORRUPT`.
+pub struct Reader<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(bytes: &'a [u8]) -> Reader<'a> {
+        Reader { rest: bytes }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rest.is_empty()
+    }
+
+    pub fn take(&mut self, length: usize) -> Result<&'a [u8], Error> {
+        let (taken, rest) = self
+            .rest
+            .split_at_checked(length)
+            .ok_or_else(|| damaged("a structure ends early"))?;
+        self.rest = rest;
+        Ok(taken)
+    }
+
+    pub fn array<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        let taken = self.take(N)?;
+        Ok(std::array::from_fn(|i| taken[i]))
+    }
+
+    pub fn u8(&mut self) -> Result<u8, Error> {
+        Ok(self.array::<1>()?[0])
+    }
+
+    pub fn u16(&mut self) -> Result<u16, Error> {
+        self.array().map(u16::from_le_bytes)
+    }
+
+    pub fn u32(&mut self) -> Result<u32, Error> {
+        self.array().map(u32::from_le_bytes)
+    }
+
+    pub fn u64(&mut self) -> Result<u64, Error> {
+        self.array().map(u64::from_le_bytes)
+    }
+
+    /// A `u16` count of at most `max`.
+    pub fn count(&mut self, max: usize) -> Result<usize, Error> {
+        let count = usize::from(self.u16()?);
+        if count > max {
+            return Err(damaged("a count passes its limit"));
+        }
+        Ok(count)
+    }
+
+    /// A `u32` length of at most `max` and that many bytes.
+    pub fn bytes(&mut self, max: usize) -> Result<&'a [u8], Error> {
+        let length = self.u32()? as usize;
+        if length > max {
+            return Err(damaged("a length passes its limit"));
+        }
+        self.take(length)
+    }
+
+    pub fn data_type(&mut self) -> Result<DataType, Error> {
+        DataType::from_code(self.array()?).ok_or_else(|| damaged("an unknown type"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_text_and_stored_round_trip() {
+        let decimal = DataType::Decimal {
+            precision: 5,
+            scale: 2,
+        };
+        let cases = [
+            (Value::Null, DataType::Text, "NULL"),
+            (Value::Boolean(true), DataType::Boolean, "true"),
+            (Value::SmallInt(-3), DataType::SmallInt, "-3"),
+            (
+                Value::HugeInt(i128::MIN),
+                DataType::HugeInt,
+                "-170141183460469231731687303715884105728",
+            ),
+            (
+                Value::Decimal {
+                    unscaled: -5,
+                    scale: 2,
+                },
+                decimal,
+                "-0.05",
+            ),
+            (
+                Value::Decimal {
+                    unscaled: 12345,
+                    scale: 2,
+                },
+                decimal,
+                "123.45",
+            ),
+            (Value::Text("é".into()), DataType::Text, "é"),
+            (Value::Bytes(vec![0, 255]), DataType::Bytes, "00ff"),
+            (Value::Date(MIN_DATE), DataType::Date, "0001-01-01"),
+            (Value::Date(19_782), DataType::Date, "2024-02-29"),
+            (
+                Value::Timestamp(MAX_TIMESTAMP),
+                DataType::Timestamp,
+                "9999-12-31 23:59:59.999999",
+            ),
+            (
+                Value::Timestamp(-1),
+                DataType::Timestamp,
+                "1969-12-31 23:59:59.999999",
+            ),
+        ];
+        for (value, data_type, text) in cases {
+            assert_eq!(value.to_string(), text);
+            let mut bytes = Vec::new();
+            value.encode(&mut bytes);
+            assert_eq!(bytes.len(), value.encoded_len());
+            assert_eq!(
+                Value::decode(&mut Reader::new(&bytes), data_type).unwrap(),
+                value
+            );
+            for length in 0..bytes.len() {
+                assert!(Value::decode(&mut Reader::new(&bytes[..length]), data_type).is_err());
+            }
+        }
+        let mut outside = Vec::new();
+        Value::Date(MAX_DATE + 1).encode(&mut outside);
+        assert!(Value::decode(&mut Reader::new(&outside), DataType::Date).is_err());
+        assert!(
+            !Value::Decimal {
+                unscaled: 100_000,
+                scale: 2
+            }
+            .fits(decimal)
+        );
+    }
+}

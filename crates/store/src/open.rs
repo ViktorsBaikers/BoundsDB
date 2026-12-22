@@ -6,28 +6,39 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use boundsdb_types::{DatabaseId, Digest, Error, ErrorCode, Revision};
+use boundsdb_types::{DatabaseId, Digest, Error, ErrorCode, Revision, limits};
 use boundsdb_wal::{
-    FRAME_MAGIC, FRONTIER_BYTES, Frontier, LOG_HEADER_BYTES, LogHeader, MIN_FRAME_BYTES,
+    FRONTIER_BYTES, Frontier, LOG_HEADER_BYTES, LogHeader, MIN_FRAME_BYTES, classify,
 };
 
 use crate::boot::{self, BOOT_BYTES, Boot};
+use crate::commit::Writer;
 use crate::notice::{self, MAX_NOTICES_BYTES};
-use crate::{Health, Notice, NoticeKind, Vfs, VfsFile};
+use crate::replay::{apply_frame, replay};
+use crate::{Notice, NoticeKind, Root, Vfs, VfsFile};
 
 const LOCK: &str = "LOCK";
 const BOOT: [&str; 2] = ["boot-0", "boot-1"];
-const FRONTIER: [&str; 2] = ["frontier-0", "frontier-1"];
-const LOG: &str = "log-00000001";
+pub(crate) const FRONTIER: [&str; 2] = ["frontier-0", "frontier-1"];
+pub(crate) const LOG: &str = "log-00000001";
 const NOTICES: &str = "notices";
 const REQUIRED: [&str; 6] = [LOCK, BOOT[0], BOOT[1], FRONTIER[0], FRONTIER[1], LOG];
 const CHECKPOINT: &str = "checkpoint-";
 const TMP_BOOT: &str = "tmp-boot";
 const TMP_NOTICES: &str = "tmp-notices";
+const TMP_FRONTIER: &str = "tmp-frontier";
 const HEADER_END: u64 = LOG_HEADER_BYTES as u64;
 pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(1);
 
 type Lock = Box<dyn VfsFile>;
+
+/// What an init or open found in the store.
+pub(crate) struct Opened {
+    pub database_id: DatabaseId,
+    pub root: Root,
+    pub writer: Writer,
+    pub notices: Vec<Notice>,
+}
 
 fn io_error(what: impl Display, error: io::Error) -> Error {
     Error::new(ErrorCode::IoError, format!("cannot {what}: {error}"))
@@ -215,7 +226,7 @@ pub(crate) fn init(
     path: &Path,
     database_id: DatabaseId,
     lock_wait: Duration,
-) -> Result<(Lock, PathBuf, Health), Error> {
+) -> Result<(Lock, PathBuf, Opened), Error> {
     let resolved = match vfs.resolve(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => {
             let name = path
@@ -272,8 +283,8 @@ pub(crate) fn init(
         error
     };
     take_new(&*lock, &dir, lock_wait).map_err(unfinished)?;
-    let health = fill(vfs, parent, &dir, database_id).map_err(unfinished)?;
-    Ok((lock, dir, health))
+    let opened = fill(vfs, parent, &dir, database_id).map_err(unfinished)?;
+    Ok((lock, dir, opened))
 }
 
 /// Writes every store file of a locked, empty directory.
@@ -282,7 +293,7 @@ fn fill(
     parent: &Path,
     dir: &Path,
     database_id: DatabaseId,
-) -> Result<Health, Error> {
+) -> Result<Opened, Error> {
     sync_dir(vfs, dir)?;
 
     let header = LogHeader { database_id }.encode();
@@ -318,10 +329,11 @@ fn fill(
         sync_dir(vfs, dir)?;
     }
     // Not CORRUPT: a new database has no copy to restore.
-    verify(vfs, dir).map_err(|mut error| {
+    let verified = verify(vfs, dir, limits::MAX_STORE_BYTES).map_err(|mut error| {
         error.code = ErrorCode::IoError;
         error
-    })
+    });
+    Ok(verified?.0)
 }
 
 /// The `LOCK` file, held once opened, its length and the names beside it. The
@@ -359,8 +371,12 @@ fn lock_and_list(vfs: &dyn Vfs, dir: &Path) -> Result<Option<Locked>, Error> {
     Ok(Some((lock, lock_length, names)))
 }
 
-/// Open steps 1 to 5. No file is changed.
-pub(crate) fn open(vfs: &dyn Vfs, path: &Path) -> Result<(Lock, PathBuf, Health), Error> {
+/// Open steps 1 to 6 and 8 to 10. Every refusal comes before the first write.
+pub(crate) fn open(
+    vfs: &dyn Vfs,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<(Lock, PathBuf, Opened), Error> {
     let dir = vfs.resolve(path).map_err(|error| match error.kind() {
         ErrorKind::NotFound | ErrorKind::NotADirectory => foreign(path),
         _ => io_error(format!("resolve {}", path.display()), error),
@@ -387,8 +403,9 @@ pub(crate) fn open(vfs: &dyn Vfs, path: &Path) -> Result<(Lock, PathBuf, Health)
             if lock_length != Some(0) {
                 return Err(corrupt(LOCK, "is not empty"));
             }
-            let health = verify(vfs, &dir)?;
-            Ok((lock, dir, health))
+            let (opened, repair) = verify(vfs, &dir, max_bytes)?;
+            recover(vfs, &dir, repair)?;
+            Ok((lock, dir, opened))
         }
         _ => Err(
             judge(vfs, &dir, &names, lock_length, missing.unwrap_or(LOCK))
@@ -406,7 +423,7 @@ fn is_store_name(name: &str) -> bool {
     REQUIRED.contains(&name)
         || matches!(
             name,
-            NOTICES | TMP_BOOT | TMP_NOTICES | "tmp-checkpoint" | "tmp-frontier"
+            NOTICES | TMP_BOOT | TMP_NOTICES | "tmp-checkpoint" | TMP_FRONTIER
         )
         || name.strip_prefix(CHECKPOINT).is_some_and(|generation| {
             generation.len() == 16
@@ -543,8 +560,88 @@ fn written_slot(vfs: &dyn Vfs, dir: &Path, index: usize) -> Result<Option<Databa
     Ok(Some(slot.database_id))
 }
 
-/// Open steps 2 to 5 for a store without commits.
-fn verify(vfs: &dyn Vfs, dir: &Path) -> Result<Health, Error> {
+/// What open steps 8 to 10 write.
+struct Repair {
+    /// Whether bytes follow the last accepted frame.
+    tail: bool,
+    /// The offset and bytes of the frame opened beyond the newest record.
+    frame: Option<(u64, Vec<u8>)>,
+    /// The record of the opened frame, or else the newest readable one.
+    record: Frontier,
+    /// The newest boot slot.
+    boot: Boot,
+}
+
+/// Replaces `name` with a durable copy. A leftover `temporary` is overwritten.
+fn replace(
+    vfs: &dyn Vfs,
+    dir: &Path,
+    temporary: &str,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    let from = dir.join(temporary);
+    // Removed, not truncated: a link left here must not redirect the write.
+    let cleared = match vfs.remove(&from) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    };
+    let name = dir.join(name);
+    cleared
+        .and_then(|()| vfs.create_private(&from))
+        .and_then(|file| {
+            // Before the sync, which then saves these too.
+            file.keep_owner_and_mode(&name)?;
+            file.write_at(bytes, 0)?;
+            file.sync()
+        })
+        .and_then(|()| vfs.rename(&from, &name))
+        .map_err(|error| io_error(format!("replace {}", name.display()), error))?;
+    sync_dir(vfs, dir)
+}
+
+/// Open steps 8 to 10. What this open read is written again, because a sync
+/// that failed earlier may have left it unsaved.
+fn recover(vfs: &dyn Vfs, dir: &Path, repair: Repair) -> Result<(), Error> {
+    let Repair {
+        tail,
+        frame,
+        record,
+        boot,
+    } = repair;
+    let slot = FRONTIER[(record.sequence % 2) as usize];
+    let at = |name: &str| {
+        let what = format!("write {}", dir.join(name).display());
+        move |error| io_error(what, error)
+    };
+    let log = vfs.open(&dir.join(LOG)).map_err(at(LOG))?;
+    if tail {
+        log.truncate(record.log_end)
+            .and_then(|()| log.sync())
+            .map_err(at(LOG))?;
+    }
+    match frame {
+        Some((offset, bytes)) => {
+            log.write_at(&bytes, offset)
+                .and_then(|()| log.sync())
+                .map_err(at(LOG))?;
+            vfs.open(&dir.join(slot))
+                .and_then(|file| {
+                    file.write_at(&record.encode(), 0)?;
+                    // A damaged slot may be longer than a record.
+                    file.truncate(FRONTIER_BYTES as u64)?;
+                    file.sync()
+                })
+                .map_err(at(slot))?;
+        }
+        None => replace(vfs, dir, TMP_FRONTIER, slot, &record.encode())?,
+    }
+    let name = BOOT[(boot.generation % 2) as usize];
+    replace(vfs, dir, TMP_BOOT, name, &boot.encode())
+}
+
+/// Open steps 2 to 6 for a store without a checkpoint. No file is changed.
+fn verify(vfs: &dyn Vfs, dir: &Path, max_bytes: u64) -> Result<(Opened, Repair), Error> {
     let slot = |index: usize| {
         let name = BOOT[index];
         let (bytes, length) = load(vfs, dir, name, BOOT_BYTES)?;
@@ -579,27 +676,85 @@ fn verify(vfs: &dyn Vfs, dir: &Path) -> Result<Health, Error> {
             [Some(only), None] | [None, Some(only)] => only,
             _ => return Err(corrupt("frontier", "no usable pair of records")),
         };
+    // Far past any store lifetime; the next sequences must not overflow.
+    if newest.sequence > u64::MAX / 2 {
+        return Err(corrupt("frontier", "a sequence is out of range"));
+    }
 
-    let (log, log_bytes) = load(vfs, dir, LOG, LOG_HEADER_BYTES + FRAME_MAGIC.len())?;
-    let (header, after) = log.split_at(log.len().min(LOG_HEADER_BYTES));
+    let at_log = |error: io::Error| {
+        if absent_or_damaged(&error) {
+            corrupt(LOG, error)
+        } else {
+            unreadable(dir, LOG, error)
+        }
+    };
+    let log = vfs.open(&dir.join(LOG)).map_err(at_log)?;
+    let log_bytes = log.length().map_err(at_log)?;
+    let mut read = |offset: u64, length: usize| {
+        let mut bytes = vec![0; length];
+        log.read_at(&mut bytes, offset).map_err(at_log)?;
+        Ok(bytes)
+    };
+    let header = read(0, log_bytes.min(HEADER_END) as usize)?;
     let digest =
-        header_digest(header, database_id).ok_or_else(|| corrupt_at(LOG, 0, "damaged header"))?;
+        header_digest(&header, database_id).ok_or_else(|| corrupt_at(LOG, 0, "damaged header"))?;
     if log_bytes < newest.log_end {
         return Err(corrupt_at(LOG, log_bytes, "the log is short"));
     }
-    let mut readable = records.iter().flatten();
-    if !readable.all(|record| matches_header(record, digest)) {
-        return Err(corrupt_at(LOG, HEADER_END, "no frame matches the frontier"));
-    }
+    let (mut root, mut identities) = replay(&mut read, digest, &newest, &records, max_bytes)?;
 
-    // No frame can be verified here, so a damaged record always refuses.
-    if let Some(index) = records.iter().position(Option::is_none) {
+    // Two frames of any size fit, and two are enough to refuse.
+    let max_frame = MIN_FRAME_BYTES + limits::MAX_TRANSACTION_BYTES as u64;
+    let rest = (log_bytes - newest.log_end).min(2 * max_frame);
+    let mut after = read(newest.log_end, rest as usize)?;
+    let next = root.revision().0 + 1;
+    let found = classify(&after, newest.frame_digest, Revision(next));
+    if found.frames > 1 {
+        return Err(corrupt(
+            "frontier",
+            "two or more frames follow the newest record",
+        ));
+    }
+    if found.frames == 0
+        && let Some(index) = records.iter().position(Option::is_none)
+    {
         return Err(corrupt(FRONTIER[index], "the record is damaged"));
     }
-    // A tail that is too short or starts otherwise holds no frame and is left in place.
-    if log_bytes - HEADER_END >= MIN_FRAME_BYTES && after == FRAME_MAGIC {
-        return Err(corrupt_at(LOG, HEADER_END, "a frame cannot be verified"));
+    let mut record = newest;
+    let mut frame = None;
+    if found.frames == 1 {
+        after.truncate(found.length);
+        let log_end = newest.log_end + found.length as u64;
+        if log_end - HEADER_END > limits::MAX_LOG_SINCE_CHECKPOINT {
+            return Err(corrupt_at(LOG, newest.log_end, "more log than the limit"));
+        }
+        let frame_digest = apply_frame(
+            &mut root,
+            &mut identities,
+            &after,
+            newest.log_end,
+            next,
+            newest.frame_digest,
+        )?;
+        record = Frontier {
+            database_id,
+            sequence: newest.sequence + 1,
+            revision: Revision(next),
+            log_end,
+            frame_digest,
+        };
+        frame = Some((newest.log_end, after));
     }
+    let repair = Repair {
+        tail: log_bytes > record.log_end,
+        frame,
+        record,
+        boot: if first.generation > second.generation {
+            first
+        } else {
+            second
+        },
+    };
 
     let (bytes, length) = probe(vfs, dir, NOTICES, MAX_NOTICES_BYTES)?.unwrap_or_default();
     let notices = notice::decode(&bytes, database_id)
@@ -608,20 +763,26 @@ fn verify(vfs: &dyn Vfs, dir: &Path) -> Result<Health, Error> {
             vec![Notice {
                 kind: NoticeKind::NoticesDamaged,
                 slot: 0,
-                revision: newest.revision,
+                revision: record.revision,
                 offset: 0,
                 length: 0,
             }]
         });
-    Ok(Health {
-        database: database_id,
-        format: "1.0",
-        revision: newest.revision,
-        checkpoint_revision: Revision(0),
-        log_bytes,
-        tables: 0,
+    let writer = Writer {
+        log_end: record.log_end,
+        checkpoint_end: HEADER_END,
+        sequence: record.sequence,
+        digest: record.frame_digest,
+        identities,
+        read_only: false,
+    };
+    let opened = Opened {
+        database_id,
+        root,
+        writer,
         notices,
-    })
+    };
+    Ok((opened, repair))
 }
 
 #[cfg(test)]
@@ -668,6 +829,9 @@ mod tests {
         /// Runs after the first listing.
         after_list: Mutex<Option<Hook>>,
         directory_renames: AtomicUsize,
+        /// Sets owner and group of a new file in place of `fchown`.
+        #[cfg(unix)]
+        chown: Option<crate::vfs::Chown>,
     }
 
     struct Contested {
@@ -677,7 +841,13 @@ mod tests {
         fails: bool,
         on_lock: Mutex<Option<Hook>>,
         identity_fails: bool,
+        #[cfg(unix)]
+        chown: Option<(fs::File, crate::vfs::Chown)>,
     }
+
+    /// The mode of each file that a set `chown` is about to change. One test sets it.
+    #[cfg(unix)]
+    static FOUND: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
     fn count_down(left: &AtomicUsize) -> bool {
         let taken = |left: usize| left.checked_sub(1);
@@ -721,10 +891,19 @@ mod tests {
         fn truncate(&self, length: u64) -> io::Result<()> {
             self.file.truncate(length)
         }
+        fn keep_owner_and_mode(&self, of: &Path) -> io::Result<()> {
+            #[cfg(unix)]
+            if let Some((file, chown)) = &self.chown {
+                use std::os::unix::fs::MetadataExt;
+                FOUND.lock().unwrap().push(file.metadata()?.mode());
+                return crate::vfs::keep_owner_and_mode_with(file, of, *chown);
+            }
+            self.file.keep_owner_and_mode(of)
+        }
     }
 
     impl Faults {
-        fn contested(&self, file: Lock, on_lock: Option<Hook>) -> Lock {
+        fn contested(&self, file: Lock, on_lock: Option<Hook>) -> Box<Contested> {
             Box::new(Contested {
                 file,
                 busy: self.busy.into(),
@@ -732,6 +911,8 @@ mod tests {
                 fails: self.lock_fails,
                 on_lock: Mutex::new(on_lock),
                 identity_fails: self.identity_fails,
+                #[cfg(unix)]
+                chown: None,
             })
         }
     }
@@ -752,6 +933,17 @@ mod tests {
             }
             let on_lock = self.on_lock.lock().unwrap().take();
             Ok(self.contested(StdVfs.create(path)?, on_lock))
+        }
+        fn create_private(&self, path: &Path) -> io::Result<Box<dyn VfsFile>> {
+            let made = StdVfs.create_private(path)?;
+            #[cfg(unix)]
+            if let Some(chown) = self.chown {
+                let file = fs::File::options().read(true).write(true).open(path)?;
+                let mut found = self.contested(made, None);
+                found.chown = Some((file, chown));
+                return Ok(found);
+            }
+            Ok(made)
         }
         fn open(&self, path: &Path) -> io::Result<Box<dyn VfsFile>> {
             let is = |name: &str| path.file_name().is_some_and(|file| file == name);
@@ -804,6 +996,10 @@ mod tests {
     }
 
     const ID: DatabaseId = DatabaseId([1; 16]);
+
+    fn open(vfs: &dyn Vfs, path: &Path) -> Result<(Lock, PathBuf, Opened), Error> {
+        super::open(vfs, path, limits::MAX_STORE_BYTES)
+    }
 
     struct Temp(PathBuf);
 
@@ -972,7 +1168,7 @@ mod tests {
                 appearing: Mutex::new(Some(keep)),
                 ..Faults::default()
             };
-            open(&vfs, &dir).map(|(.., health)| health.database)
+            open(&vfs, &dir).map(|(.., opened)| opened.database_id)
         };
         assert_eq!(appearing("done", false), Ok(ID));
         assert_eq!(refused(appearing("running", true)).code, ErrorCode::DbBusy);
@@ -1213,6 +1409,139 @@ mod tests {
         }
         fs::write(partial.join("notes.txt"), "keep").unwrap();
         check(&partial, LOG, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_slots_keep_mode_and_owner() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+
+        let temp = Temp::new("kept");
+        let dir = temp.store("db");
+        let own = fs::metadata(&dir).unwrap().gid();
+        // Another group of this user if there is one; another owner would need root.
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let groups = status.lines().find_map(|line| line.strip_prefix("Groups:"));
+        let mut groups = groups.unwrap_or_default().split_whitespace();
+        let other = groups.find_map(|group| group.parse().ok().filter(|&g| g != own));
+        let slots = [BOOT[0], BOOT[1], FRONTIER[0], FRONTIER[1]].map(|name| dir.join(name));
+        for slot in &slots {
+            fs::set_permissions(slot, fs::Permissions::from_mode(0o620)).unwrap();
+            chown(slot, None, other).unwrap();
+        }
+        let files = || {
+            slots.each_ref().map(|slot| {
+                let found = fs::metadata(slot).unwrap();
+                (found.mode() & 0o7777, found.uid(), found.gid(), found.ino())
+            })
+        };
+        let before = files();
+        let chown = |chown| Faults {
+            chown: Some(chown),
+            ..Faults::default()
+        };
+        let broken = chown(|_, _, _| Err(io::Error::other("injected")));
+        assert_eq!(refused(open(&broken, &dir)).code, ErrorCode::IoError);
+        assert_eq!(files(), before);
+
+        open(&StdVfs, &dir).unwrap();
+        let after = files();
+        let kept =
+            |found: [(u32, u32, u32, u64); 4]| found.map(|(mode, uid, gid, _)| (mode, uid, gid));
+        assert_eq!(kept(after), kept(before));
+        // One boot slot and one frontier slot were replaced.
+        let replaced = before.iter().zip(&after).filter(|(a, b)| a.3 != b.3);
+        assert_eq!(replaced.count(), 2);
+
+        // A refused owner: the group, set on its own, is still kept.
+        let unowned = chown(|file, uid, gid| match gid {
+            None => Err(ErrorKind::PermissionDenied.into()),
+            Some(_) => std::os::unix::fs::fchown(file, uid, gid),
+        });
+        open(&unowned, &dir).unwrap();
+        assert_eq!(kept(files()), kept(before));
+        // The temporary file of a slot is never open to group and others.
+        let found = std::mem::take(&mut *FOUND.lock().unwrap());
+        let private = found.iter().all(|mode| mode & 0o077 == 0);
+        assert!(found.len() == 3 && private, "{found:?}");
+
+        // The group cannot be set, refused or unmapped in a container (EINVAL): the open
+        // succeeds, and a group that differs gets no more than others do.
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let denied = chown(|_, _, _| {
+            CALLS.fetch_add(1, SeqCst);
+            Err(ErrorKind::PermissionDenied.into())
+        });
+        let unmapped = chown(|_, _, _| {
+            CALLS.fetch_add(1, SeqCst);
+            Err(ErrorKind::InvalidInput.into())
+        });
+        for faults in [&denied, &unmapped] {
+            for (group, mode) in [
+                (other, if other.is_some() { 0o600 } else { 0o620 }),
+                (Some(own), 0o620),
+            ] {
+                for slot in &slots {
+                    fs::set_permissions(slot, fs::Permissions::from_mode(0o620)).unwrap();
+                    std::os::unix::fs::chown(slot, None, group).unwrap();
+                }
+                let last = files();
+                open(faults, &dir).unwrap();
+                let replaced = last.iter().zip(files()).filter(|(a, b)| a.3 != b.3);
+                let modes: Vec<u32> = replaced.map(|(_, new)| new.0).collect();
+                assert_eq!(modes, [mode; 2]);
+                // Owner and group of both replaced slots, each on its own.
+                assert_eq!(CALLS.swap(0, SeqCst), 4);
+            }
+        }
+
+        another_owner(&temp.0);
+    }
+
+    /// The order of the calls, which a recording `chown` notes, and a file of another owner.
+    #[cfg(unix)]
+    fn another_owner(dir: &Path) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        type Call = (Option<u32>, Option<u32>, u32);
+        static SEEN: Mutex<Vec<Call>> = Mutex::new(Vec::new());
+        let record: crate::vfs::Chown = |file, uid, gid| {
+            let mode = file.metadata()?.mode();
+            SEEN.lock().unwrap().push((uid, gid, mode));
+            Ok(())
+        };
+        let make = |name: &str, mode| {
+            let path = dir.join(name);
+            let file = fs::File::create_new(&path).unwrap();
+            file.set_permissions(fs::Permissions::from_mode(mode))
+                .unwrap();
+            (path, file)
+        };
+        let ((own, _), (_, file)) = (make("own", 0o620), make("mine", 0o600));
+        // The owner comes last, when the mode is already complete; 0620 is cut before that.
+        crate::vfs::keep_owner_and_mode_with(&file, &own, record).unwrap();
+        let last = std::mem::take(&mut *SEEN.lock().unwrap()).pop();
+        assert_eq!(last.unwrap().2 & 0o7777, 0o620);
+
+        let theirs = Path::new("/etc/passwd");
+        let (old, mine) = (fs::metadata(theirs).unwrap(), file.metadata().unwrap());
+        // A group that cannot be kept gets what others get. This needs another group than
+        // ours at `theirs`; with the same one nothing is cut.
+        crate::vfs::keep_owner_and_mode_with(&file, theirs, |_, _, _| {
+            Err(ErrorKind::PermissionDenied.into())
+        })
+        .unwrap();
+        assert_eq!(file.metadata().unwrap().mode(), old.mode());
+
+        if old.uid() == mine.uid() {
+            eprintln!("skipped: this user owns {}", theirs.display());
+            return;
+        }
+        crate::vfs::keep_owner_and_mode_with(&file, theirs, record).unwrap();
+        let seen = SEEN.lock().unwrap();
+        let ids: Vec<_> = seen.iter().map(|&(uid, gid, _)| (uid, gid)).collect();
+        let gid = (old.gid() != mine.gid()).then_some(old.gid());
+        assert_eq!(ids, [(None, gid), (Some(old.uid()), None)]);
     }
 
     #[test]

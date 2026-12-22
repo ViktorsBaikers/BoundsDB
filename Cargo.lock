@@ -6,7 +6,29 @@ version = 4
 name = "boundsdb"
 version = "0.1.0"
 dependencies = [
+ "boundsdb-binder",
+ "boundsdb-catalog",
+ "boundsdb-runtime",
  "boundsdb-store",
+ "boundsdb-syntax",
+ "boundsdb-txn",
+ "boundsdb-types",
+ "boundsdb-wal",
+]
+
+[[package]]
+name = "boundsdb-binder"
+version = "0.1.0"
+dependencies = [
+ "boundsdb-catalog",
+ "boundsdb-syntax",
+ "boundsdb-types",
+]
+
+[[package]]
+name = "boundsdb-catalog"
+version = "0.1.0"
+dependencies = [
  "boundsdb-types",
 ]
 
@@ -18,11 +40,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "boundsdb-runtime"
+version = "0.1.0"
+dependencies = [
+ "boundsdb-binder",
+ "boundsdb-types",
+]
+
+[[package]]
 name = "boundsdb-store"
 version = "0.1.0"
 dependencies = [
+ "boundsdb-catalog",
  "boundsdb-types",
  "boundsdb-wal",
+]
+
+[[package]]
+name = "boundsdb-syntax"
+version = "0.1.0"
+dependencies = [
+ "boundsdb-types",
+]
+
+[[package]]
+name = "boundsdb-txn"
+version = "0.1.0"
+dependencies = [
+ "boundsdb-catalog",
+ "boundsdb-store",
+ "boundsdb-types",
 ]
 
 [[package]]
@@ -33,5 +80,6 @@ version = "0.1.0"
 name = "boundsdb-wal"
 version = "0.1.0"
 dependencies = [
+ "boundsdb-catalog",
  "boundsdb-types",
 ]

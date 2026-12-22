@@ -12,5 +12,6 @@ workspace = true
 fault-injection = []
 
 [dependencies]
+boundsdb-catalog = { path = "../catalog" }
 boundsdb-types = { path = "../types" }
 boundsdb-wal = { path = "../wal" }

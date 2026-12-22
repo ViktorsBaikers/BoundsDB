@@ -1,8 +1,6 @@
 use std::fmt::{self, Write};
 
 /// One JSON value. Object keys keep their order.
-// Later output schemas use the variants that no command builds yet.
-#[allow(dead_code)]
 pub enum Json {
     Null,
     Bool(bool),

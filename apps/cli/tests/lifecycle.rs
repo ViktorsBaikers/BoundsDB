@@ -151,11 +151,11 @@ fn init_doctor_reopen() {
         let log = path.join("log-00000001");
         let header = fs::read(&log).unwrap();
         fs::write(&log, [header.as_slice(), b"torn"].concat()).unwrap();
-        assert!(succeeds("doctor", &path).contains("\"log_bytes\":\"100\""));
+        assert!(succeeds("doctor", &path).contains("\"log_bytes\":\"96\""));
+        assert_eq!(fs::read(&log).unwrap(), header);
         fs::write(&log, [header.as_slice(), b"BNDSFRAM", &[0; 128]].concat()).unwrap();
-        let error = refuses("doctor", &path, 5, "CORRUPT");
-        assert!(error.contains("log-00000001"), "{error}");
-        assert!(error.contains("\"offset\":\"96\""), "{error}");
+        assert!(succeeds("doctor", &path).contains("\"log_bytes\":\"96\""));
+        assert_eq!(fs::read(&log).unwrap(), header);
         fs::write(&log, &header[..95]).unwrap();
         assert!(refuses("doctor", &path, 5, "CORRUPT").contains("log-00000001"));
         fs::write(&log, header).unwrap();
@@ -194,6 +194,19 @@ fn init_doctor_reopen() {
             keeps_files(&error);
             succeeds("doctor", path);
         }
+
+        // The step names the resolved path, not the relative one as typed.
+        let full = fs::File::options().write(true).open("/dev/full").unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_boundsdb"))
+            .args(["init", "relative"])
+            .current_dir(&temp.0)
+            .stdout(full)
+            .output()
+            .unwrap();
+        let error = String::from_utf8(out.stderr).unwrap();
+        let resolved = temp.0.canonicalize().unwrap().join("relative");
+        let step = format!("run `boundsdb doctor '{}'` to see it", resolved.display());
+        assert!(error.contains(&step), "{error}");
     }
     let out = Command::new(env!("CARGO_BIN_EXE_boundsdb"))
         .args(["init", "bare"])

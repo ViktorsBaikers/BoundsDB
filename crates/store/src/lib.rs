@@ -1,15 +1,19 @@
 pub mod boot;
+mod commit;
 pub mod notice;
 mod open;
+mod replay;
+pub mod root;
 pub mod vfs;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use boundsdb_types::{DatabaseId, Error, Revision, limits};
+use boundsdb_types::{DatabaseId, Error, ErrorCode, Revision, TransactionId, limits};
 pub use notice::{Notice, NoticeKind};
 #[doc(hidden)]
 pub use open::doctor_step;
+pub use root::{Root, Staged};
 pub use vfs::{StdVfs, Vfs, VfsFile};
 
 /// Store limits that tests may lower. A higher value is cut to the limit.
@@ -55,45 +59,93 @@ pub struct Health {
     pub notices: Vec<Notice>,
 }
 
+/// One open database directory. It holds the lock until it is dropped.
 pub struct Store {
     // Held for the life of the store: dropping it releases the database.
     _lock: Box<dyn VfsFile>,
-    _vfs: Arc<dyn Vfs>,
-    _dir: PathBuf,
+    vfs: Arc<dyn Vfs>,
+    dir: PathBuf,
     limits: StoreLimits,
-    health: Health,
+    database_id: DatabaseId,
+    notices: Vec<Notice>,
+    // Lock order: the writer mutex, then this lock. Readers only clone the root.
+    current: RwLock<Arc<Root>>,
+    writer: Mutex<commit::Writer>,
 }
 
 impl Store {
+    fn new(
+        vfs: Arc<dyn Vfs>,
+        limits: StoreLimits,
+        (lock, dir, mut opened): (Box<dyn VfsFile>, PathBuf, open::Opened),
+    ) -> Store {
+        let limits = limits.capped();
+        opened.root.max_bytes = Some(limits.max_store_bytes);
+        Store {
+            _lock: lock,
+            vfs,
+            dir,
+            limits,
+            database_id: opened.database_id,
+            notices: opened.notices,
+            current: RwLock::new(Arc::new(opened.root)),
+            writer: Mutex::new(opened.writer),
+        }
+    }
+
     pub fn init(
         vfs: Arc<dyn Vfs>,
         path: &Path,
         limits: StoreLimits,
         database_id: DatabaseId,
     ) -> Result<Store, Error> {
-        let (lock, dir, health) = open::init(&*vfs, path, database_id, open::LOCK_WAIT)?;
-        Ok(Store {
-            _lock: lock,
-            _vfs: vfs,
-            _dir: dir,
-            limits: limits.capped(),
-            health,
-        })
+        let opened = open::init(&*vfs, path, database_id, open::LOCK_WAIT)?;
+        Ok(Store::new(vfs, limits, opened))
     }
 
     pub fn open(vfs: Arc<dyn Vfs>, path: &Path, limits: StoreLimits) -> Result<Store, Error> {
-        let (lock, dir, health) = open::open(&*vfs, path)?;
-        Ok(Store {
-            _lock: lock,
-            _vfs: vfs,
-            _dir: dir,
-            limits: limits.capped(),
-            health,
-        })
+        let opened = open::open(&*vfs, path, limits.capped().max_store_bytes)?;
+        Ok(Store::new(vfs, limits, opened))
+    }
+
+    /// The newest committed state. It never changes once returned.
+    pub fn root(&self) -> Arc<Root> {
+        let current = self.current.read().unwrap_or_else(PoisonError::into_inner);
+        current.clone()
+    }
+
+    /// The revision that committed `id`, if one did.
+    pub fn committed(&self, id: TransactionId) -> Option<Revision> {
+        self.writer().identities.get(&id).copied()
+    }
+
+    /// Writes the state at the newest revision so that opening replays less.
+    pub fn checkpoint(&self) -> Result<Revision, Error> {
+        let message = "a checkpoint is not supported yet";
+        Err(Error::new(ErrorCode::Unsupported, message))
+    }
+
+    pub fn database_id(&self) -> DatabaseId {
+        self.database_id
+    }
+
+    /// The notices of this open.
+    pub fn notices(&self) -> &[Notice] {
+        &self.notices
     }
 
     pub fn status(&self) -> Health {
-        self.health.clone()
+        let log_bytes = self.writer().log_end;
+        let root = self.root();
+        Health {
+            database: self.database_id,
+            format: "1.0",
+            revision: root.revision(),
+            checkpoint_revision: Revision(0),
+            log_bytes,
+            tables: root.catalog().tables().count() as u64,
+            notices: self.notices.clone(),
+        }
     }
 
     pub fn limits(&self) -> StoreLimits {

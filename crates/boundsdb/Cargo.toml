@@ -12,5 +12,11 @@ workspace = true
 fault-injection = ["boundsdb-store/fault-injection"]
 
 [dependencies]
+boundsdb-binder = { path = "../binder" }
+boundsdb-catalog = { path = "../catalog" }
+boundsdb-runtime = { path = "../runtime" }
 boundsdb-store = { path = "../store" }
+boundsdb-syntax = { path = "../syntax" }
+boundsdb-txn = { path = "../txn" }
 boundsdb-types = { path = "../types" }
+boundsdb-wal = { path = "../wal" }

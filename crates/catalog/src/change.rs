@@ -1,0 +1,232 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use boundsdb_types::{
+    DataType, Error, ErrorCode, ExprKind, FieldId, TableId, limit_exceeded, limits,
+};
+
+use crate::{Catalog, Table};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    CreateTable { table: Table, next_row_id: u64 },
+    DropTable(TableId),
+    RenameTable(TableId, String),
+    RenameColumn(TableId, FieldId, String),
+    DropColumn(TableId, FieldId),
+}
+
+fn refuse(code: ErrorCode, message: String) -> Error {
+    Error::new(code, message)
+}
+
+fn invalid(message: &str) -> Error {
+    refuse(ErrorCode::InvalidArgument, message.into())
+}
+
+fn name_fits(name: &str) -> Result<(), Error> {
+    if name.is_empty() {
+        return Err(invalid("a name is empty"));
+    }
+    if name.len() > limits::MAX_IDENTIFIER_BYTES {
+        return Err(limit_exceeded(
+            "MAX_IDENTIFIER_BYTES",
+            limits::MAX_IDENTIFIER_BYTES,
+        ));
+    }
+    Ok(())
+}
+
+fn duplicate_table(name: &str) -> Error {
+    refuse(
+        ErrorCode::DuplicateName,
+        format!("a table named {name} exists already"),
+    )
+    .with("table", name)
+}
+
+/// Checks a new table on its own and against the IDs in use.
+fn check_table(catalog: &Catalog, table: &Table) -> Result<(), Error> {
+    name_fits(&table.name)?;
+    if catalog.find(&table.name).is_some() {
+        return Err(duplicate_table(&table.name));
+    }
+    if catalog.tables.len() >= limits::MAX_TABLES {
+        return Err(limit_exceeded("MAX_TABLES", limits::MAX_TABLES));
+    }
+    if table.columns.is_empty() {
+        return Err(invalid("a table needs a column"));
+    }
+    for (count, max, name) in [
+        (table.columns.len(), limits::MAX_COLUMNS, "MAX_COLUMNS"),
+        (table.keys.len(), limits::MAX_KEYS, "MAX_KEYS"),
+        (table.checks.len(), limits::MAX_CHECKS, "MAX_CHECKS"),
+    ] {
+        if count > max {
+            return Err(limit_exceeded(name, max));
+        }
+    }
+
+    let mut names = HashSet::new();
+    let mut last = FieldId(0);
+    for column in &table.columns {
+        name_fits(&column.name)?;
+        if !names.insert(&column.name) {
+            let message = format!("column {} is declared twice", column.name);
+            return Err(refuse(ErrorCode::DuplicateName, message).with("columns", &column.name));
+        }
+        if column.id <= last || column.id.0 >= table.next_field_id {
+            return Err(invalid("field IDs are out of order"));
+        }
+        last = column.id;
+    }
+
+    // IDs only grow, so every one below the next is taken.
+    let mut used = HashSet::new();
+    let mut fresh = |id: u32| {
+        if id < catalog.next_object_id || id == u32::MAX || !used.insert(id) {
+            return Err(invalid("an object ID is not free"));
+        }
+        Ok(())
+    };
+    fresh(table.id.0)?;
+
+    let mut primary = false;
+    let mut last = 0;
+    for key in &table.keys {
+        fresh(key.id.0)?;
+        if key.id.0 <= last {
+            return Err(invalid("constraint IDs are out of order"));
+        }
+        last = key.id.0;
+        if key.primary && std::mem::replace(&mut primary, true) {
+            return Err(invalid("a table has one primary key"));
+        }
+        if key.fields.is_empty() {
+            return Err(invalid("a key needs a column"));
+        }
+        if key.fields.len() > limits::MAX_KEY_COLUMNS {
+            return Err(limit_exceeded("MAX_KEY_COLUMNS", limits::MAX_KEY_COLUMNS));
+        }
+        let mut seen = HashSet::new();
+        for &field in &key.fields {
+            let column = table.column_by_id(field);
+            let column = column.ok_or_else(|| invalid("a key names a missing column"))?;
+            if !seen.insert(field) {
+                return Err(invalid("a key names a column twice"));
+            }
+            if key.primary && column.nullable {
+                return Err(invalid("a primary key column is nullable"));
+            }
+        }
+    }
+
+    let mut last = 0;
+    for check in &table.checks {
+        fresh(check.id.0)?;
+        if check.id.0 <= last {
+            return Err(invalid("constraint IDs are out of order"));
+        }
+        last = check.id.0;
+        if check.expr.data_type != DataType::Boolean {
+            return Err(refuse(
+                ErrorCode::TypeMismatch,
+                "a CHECK is not BOOLEAN".into(),
+            ));
+        }
+        let mut wrong = false;
+        check.expr.visit(&mut |node| match node.kind {
+            ExprKind::Parameter(_) => wrong = true,
+            ExprKind::Field(field) => {
+                let column = table.column_by_id(field);
+                wrong |= column.is_none_or(|column| column.data_type != node.data_type);
+            }
+            _ => {}
+        });
+        if wrong {
+            return Err(invalid("a CHECK names something the table does not have"));
+        }
+    }
+    Ok(())
+}
+
+impl Catalog {
+    fn expect(&mut self, id: TableId) -> Result<&mut Table, Error> {
+        let table = self.tables.get_mut(&id);
+        let table = table
+            .ok_or_else(|| refuse(ErrorCode::UnknownTable, format!("no table has the ID {id}")))?;
+        Ok(Arc::make_mut(table))
+    }
+
+    fn expect_column(&self, id: TableId, field: FieldId) -> Result<usize, Error> {
+        let table = self
+            .table(id)
+            .ok_or_else(|| refuse(ErrorCode::UnknownTable, format!("no table has the ID {id}")))?;
+        let found = table.columns.iter().position(|column| column.id == field);
+        found.ok_or_else(|| {
+            refuse(
+                ErrorCode::UnknownColumn,
+                format!("table {} has no field {field}", table.name),
+            )
+            .with("table", &table.name)
+        })
+    }
+
+    /// Applies one change and raises the version by one. A refusal changes nothing.
+    pub fn apply(&mut self, change: &Change) -> Result<(), Error> {
+        match change {
+            Change::CreateTable { table, .. } => {
+                check_table(self, table)?;
+                let keys = table.keys.iter().map(|key| key.id.0);
+                let checks = table.checks.iter().map(|check| check.id.0);
+                let top = keys.chain(checks).fold(table.id.0, u32::max);
+                self.next_object_id = self.next_object_id.max(top + 1);
+                self.tables.insert(table.id, Arc::new(table.clone()));
+            }
+            Change::DropTable(id) => {
+                self.expect(*id)?;
+                self.tables.remove(id);
+            }
+            Change::RenameTable(id, name) => {
+                name_fits(name)?;
+                if self.find(name).is_some() {
+                    return Err(duplicate_table(name));
+                }
+                self.expect(*id)?.name.clone_from(name);
+            }
+            Change::RenameColumn(id, field, name) => {
+                name_fits(name)?;
+                let at = self.expect_column(*id, *field)?;
+                let table = self.expect(*id)?;
+                if table.column(name).is_some() {
+                    let message = format!("a column named {name} exists already");
+                    return Err(refuse(ErrorCode::DuplicateName, message).with("columns", name));
+                }
+                table.columns[at].name.clone_from(name);
+            }
+            Change::DropColumn(id, field) => {
+                let at = self.expect_column(*id, *field)?;
+                let table = self.expect(*id)?;
+                let mut used = table.keys.iter().any(|key| key.fields.contains(field));
+                for check in &table.checks {
+                    check
+                        .expr
+                        .visit(&mut |node| used |= node.kind == ExprKind::Field(*field));
+                }
+                if used {
+                    let name = &table.columns[at].name;
+                    let message = format!("a key or CHECK uses column {name}");
+                    return Err(refuse(ErrorCode::DependentObject, message)
+                        .with("table", &table.name)
+                        .with("columns", name));
+                }
+                if table.columns.len() == 1 {
+                    return Err(invalid("the last column of a table cannot be dropped"));
+                }
+                table.columns.remove(at);
+            }
+        }
+        self.version += 1;
+        Ok(())
+    }
+}

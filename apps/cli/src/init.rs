@@ -13,7 +13,9 @@ pub fn run(path: &Path) -> Result<(), Error> {
         ("revision", Json::text(health.revision)),
     ]))
     .map_err(|mut error| {
-        let step = doctor_step(path);
+        // The path as resolved, so that the step works from any directory.
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+        let step = doctor_step(&resolved);
         error.message += &format!("; the database was created, {step} to see it");
         error
     })
