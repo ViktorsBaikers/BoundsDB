@@ -266,9 +266,12 @@ impl Root {
         self.tables.get(&table).map_or(0, |data| data.rows)
     }
 
-    #[cfg(test)]
     pub(crate) fn blocks(&self, table: TableId) -> &[Arc<RowBlock>] {
         self.tables.get(&table).map_or(&[], |data| &data.blocks)
+    }
+
+    pub(crate) fn next_row_id(&self, table: TableId) -> u64 {
+        self.tables.get(&table).map_or(1, |data| data.next_row_id)
     }
 
     /// The rows of a table in insertion order. Each may still hold dropped fields.
@@ -512,7 +515,7 @@ impl Staged {
                 return Err(at_row(Error::new(ErrorCode::InvalidArgument, message)));
             }
             if block.values.is_empty() {
-                op_limit(self.ops.len() + blocks.len() + 1)?;
+                op_limit(self.ops.len() + blocks.len() + 1).map_err(at_row)?;
                 body += 5 + RowBlock::header_len(fields.len());
             }
             let row = Row {
@@ -579,5 +582,37 @@ mod tests {
         }
         // Still without the keys that went into the copies.
         assert!(insert_key(&mut old.clone(), key(1), 0));
+    }
+
+    #[test]
+    fn a_row_past_the_operation_limit_is_named() {
+        let mut staged = Staged::new(&Root::default());
+        let table = Table {
+            id: TableId(1),
+            name: "t".into(),
+            next_field_id: 2,
+            columns: vec![boundsdb_catalog::ColumnDef {
+                id: FieldId(1),
+                name: "a".into(),
+                data_type: DataType::BigInt,
+                nullable: true,
+            }],
+            keys: Vec::new(),
+            checks: Vec::new(),
+        };
+        let create = Change::CreateTable {
+            table,
+            next_row_id: 1,
+        };
+        staged.change(create).unwrap();
+        let drop = Op::Change(Change::DropTable(TableId(2)));
+        staged.ops.resize(limits::MAX_OPS, drop);
+        let mut rows = [Ok(vec![Value::Null])].into_iter();
+        let error = staged.insert(TableId(1), &mut rows, &mut |_| Ok(()));
+        let error = error.unwrap_err();
+        assert_eq!(
+            (error.detail("limit"), error.row),
+            (Some("MAX_OPS"), Some(1))
+        );
     }
 }

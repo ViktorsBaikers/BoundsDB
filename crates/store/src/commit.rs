@@ -16,6 +16,10 @@ pub(crate) struct Writer {
     pub log_end: u64,
     /// The end of the log at the newest checkpoint.
     pub checkpoint_end: u64,
+    /// The revision of the newest checkpoint, 0 without one.
+    pub checkpoint_revision: Revision,
+    /// The generation of the newest boot slot.
+    pub generation: u64,
     /// The sequence of the newest frontier record.
     pub sequence: u64,
     /// The digest that the next frame follows.
@@ -23,6 +27,8 @@ pub(crate) struct Writer {
     pub identities: Identities,
     /// Set after a failed or uncertain write, until the store is opened again.
     pub read_only: bool,
+    /// The identity of the commit that failed once its write had begun.
+    pub uncertain: Option<TransactionId>,
 }
 
 const RETRY: &str = "reopen, look up the identity, and retry only what is not committed";
@@ -123,6 +129,7 @@ impl Store {
 
         // Any failure from here stops writes until the next open.
         writer.read_only = true;
+        writer.uncertain = Some(id);
         log.write_at(&bytes, writer.log_end)
             .map_err(|e| io_failed("append to the log", e))?;
         log.sync().map_err(|e| uncertain("sync the log", e))?;
@@ -137,6 +144,7 @@ impl Store {
         writer.digest = digest;
         writer.sequence = sequence;
         writer.read_only = false;
+        writer.uncertain = None;
         Ok(revision)
     }
 }
@@ -144,11 +152,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::ffi::OsString;
-    use std::fs::TryLockError;
-    use std::io::ErrorKind;
-    use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
+    use std::path::Path;
 
     use boundsdb_catalog::{Change, Check, ColumnDef, Key, Table};
     use boundsdb_types::{
@@ -159,307 +163,21 @@ mod tests {
     use boundsdb_types::limits;
 
     use super::*;
-    use crate::{Vfs, VfsFile};
-
-    #[derive(Clone, Default, PartialEq)]
-    struct Inode {
-        directory: bool,
-        /// What a read returns.
-        live: Vec<u8>,
-        /// What survives a power loss.
-        durable: Vec<u8>,
-        /// Writes since the last sync, failed or not; `None` cuts at the offset.
-        unsynced: Vec<(usize, Option<Vec<u8>>)>,
-    }
-
-    type Names = BTreeMap<PathBuf, usize>;
-
-    /// A file system that keeps only synced bytes and synced names through a
-    /// power loss. A failed sync loses what it covered for good.
-    #[derive(Clone, Default, PartialEq)]
-    struct Fs {
-        inodes: Vec<Inode>,
-        names: Names,
-        saved: Names,
-        /// Each entry is applied whole, as a rename is.
-        unsynced: Vec<Vec<(PathBuf, Option<usize>)>>,
-    }
-
-    fn change(bytes: &mut Vec<u8>, offset: usize, data: Option<&[u8]>) {
-        let Some(data) = data else {
-            return bytes.resize(offset, 0);
-        };
-        bytes.resize(bytes.len().max(offset + data.len()), 0);
-        bytes[offset..offset + data.len()].copy_from_slice(data);
-    }
-
-    impl Fs {
-        fn power_loss(&mut self) {
-            for inode in &mut self.inodes {
-                inode.live = inode.durable.clone();
-                inode.unsynced.clear();
-            }
-            self.names = self.saved.clone();
-            self.unsynced.clear();
-        }
-
-        fn write(&mut self, inode: usize, offset: usize, data: Option<&[u8]>) {
-            let inode = &mut self.inodes[inode];
-            change(&mut inode.live, offset, data);
-            inode.unsynced.push((offset, data.map(<[u8]>::to_vec)));
-        }
-
-        fn sync(&mut self, inode: usize, saved: bool) {
-            let inode = &mut self.inodes[inode];
-            for (offset, data) in std::mem::take(&mut inode.unsynced) {
-                if saved {
-                    change(&mut inode.durable, offset, data.as_deref());
-                }
-            }
-        }
-
-        fn sync_dir(&mut self, dir: &Path, saved: bool) {
-            let (here, other): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unsynced)
-                .into_iter()
-                .partition(|names| names[0].0.parent() == Some(dir));
-            self.unsynced = other;
-            for (name, inode) in here.into_iter().flatten().filter(|_| saved) {
-                match inode {
-                    Some(inode) => self.saved.insert(name, inode),
-                    None => self.saved.remove(&name),
-                };
-            }
-        }
-
-        fn rename_names(&mut self, names: Vec<(PathBuf, Option<usize>)>) {
-            for (name, inode) in &names {
-                match inode {
-                    Some(inode) => self.names.insert(name.clone(), *inode),
-                    None => self.names.remove(name),
-                };
-            }
-            self.unsynced.push(names);
-        }
-
-        fn find(&self, path: &Path) -> io::Result<usize> {
-            let found = self.names.get(path).copied();
-            found.ok_or_else(|| ErrorKind::NotFound.into())
-        }
-
-        fn add(&mut self, path: &Path, directory: bool) -> io::Result<usize> {
-            if self.names.contains_key(path) {
-                return Err(ErrorKind::AlreadyExists.into());
-            }
-            self.inodes.push(Inode {
-                directory,
-                ..Inode::default()
-            });
-            let inode = self.inodes.len() - 1;
-            self.rename_names(vec![(path.to_owned(), Some(inode))]);
-            Ok(inode)
-        }
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    enum Mode {
-        /// The process dies before the operation.
-        Stop,
-        /// The process dies after half of a write.
-        Torn,
-        /// The operation fails and the process goes on: a write is short and
-        /// a sync loses what it covered.
-        Fail,
-    }
-
-    const MODES: [Mode; 3] = [Mode::Stop, Mode::Torn, Mode::Fail];
-
-    #[derive(Default)]
-    struct Fault {
-        /// The operations still to run, and then how one fails.
-        armed: Option<(usize, Mode)>,
-        dead: bool,
-        fired: bool,
-        /// Whether the failed operation was a write, a cut or a sync of a file.
-        wrote: bool,
-    }
-
-    #[derive(Default)]
-    struct State {
-        fs: Mutex<Fs>,
-        fault: Mutex<Fault>,
-    }
-
-    impl State {
-        fn hit(&self, writes: bool) -> Option<Mode> {
-            let mut fault = self.fault.lock().unwrap();
-            if fault.dead {
-                return Some(Mode::Stop);
-            }
-            let (left, mode) = fault.armed?;
-            if left > 0 {
-                fault.armed = Some((left - 1, mode));
-                return None;
-            }
-            fault.armed = None;
-            fault.fired = true;
-            fault.wrote = writes;
-            fault.dead = mode != Mode::Fail;
-            Some(mode)
-        }
-
-        fn run(&self) -> io::Result<std::sync::MutexGuard<'_, Fs>> {
-            match self.hit(false) {
-                None => Ok(self.fs.lock().unwrap()),
-                Some(_) => Err(io::Error::other("injected")),
-            }
-        }
-    }
-
-    #[derive(Clone, Default)]
-    struct Disk(Arc<State>);
-
-    impl Disk {
-        fn new(fs: Fs) -> Disk {
-            let disk = Disk::default();
-            *disk.0.fs.lock().unwrap() = fs;
-            disk
-        }
-
-        fn fs(&self) -> Fs {
-            self.0.fs.lock().unwrap().clone()
-        }
-
-        fn arm(&self, after: usize, mode: Mode) {
-            self.0.fault.lock().unwrap().armed = Some((after, mode));
-        }
-
-        /// Ends the faults and returns what they did.
-        fn disarm(&self) -> Fault {
-            std::mem::take(&mut *self.0.fault.lock().unwrap())
-        }
-
-        fn init(&self) -> Result<Store, Error> {
-            let vfs = Arc::new(self.clone());
-            Store::init(vfs, Path::new("/db"), Default::default(), ID)
-        }
-
-        fn open(&self) -> Result<Store, Error> {
-            Store::open(Arc::new(self.clone()), Path::new("/db"), Default::default())
-        }
-    }
-
-    struct Handle(Arc<State>, usize);
-
-    impl Vfs for Disk {
-        fn resolve(&self, path: &Path) -> io::Result<PathBuf> {
-            let fs = self.0.run()?;
-            if path != Path::new("/") {
-                fs.find(path)?;
-            }
-            Ok(path.to_owned())
-        }
-        fn create_dir(&self, path: &Path) -> io::Result<()> {
-            self.0.run()?.add(path, true).map(drop)
-        }
-        fn create(&self, path: &Path) -> io::Result<Box<dyn VfsFile>> {
-            let inode = self.0.run()?.add(path, false)?;
-            Ok(Box::new(Handle(self.0.clone(), inode)))
-        }
-        fn create_private(&self, path: &Path) -> io::Result<Box<dyn VfsFile>> {
-            self.create(path)
-        }
-        fn open(&self, path: &Path) -> io::Result<Box<dyn VfsFile>> {
-            let fs = self.0.run()?;
-            let inode = fs.find(path)?;
-            if fs.inodes[inode].directory {
-                return Err(ErrorKind::InvalidData.into());
-            }
-            Ok(Box::new(Handle(self.0.clone(), inode)))
-        }
-        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-            let mut fs = self.0.run()?;
-            let inode = fs.find(from)?;
-            fs.rename_names(vec![(from.to_owned(), None), (to.to_owned(), Some(inode))]);
-            Ok(())
-        }
-        fn remove(&self, path: &Path) -> io::Result<()> {
-            let mut fs = self.0.run()?;
-            fs.find(path)?;
-            fs.rename_names(vec![(path.to_owned(), None)]);
-            Ok(())
-        }
-        fn list(&self, path: &Path) -> io::Result<Vec<OsString>> {
-            let fs = self.0.run()?;
-            fs.find(path)?;
-            let inside = fs.names.keys().filter(|name| name.parent() == Some(path));
-            Ok(inside
-                .filter_map(|name| name.file_name())
-                .map(OsString::from)
-                .collect())
-        }
-        fn sync_dir(&self, path: &Path) -> io::Result<()> {
-            let hit = self.0.hit(false);
-            if hit.is_none() || hit == Some(Mode::Fail) {
-                self.0.fs.lock().unwrap().sync_dir(path, hit.is_none());
-            }
-            hit.map_or(Ok(()), |_| Err(io::Error::other("injected")))
-        }
-    }
-
-    impl VfsFile for Handle {
-        fn try_lock(&self) -> Result<(), TryLockError> {
-            Ok(())
-        }
-        fn is_at(&self, path: &Path) -> io::Result<bool> {
-            Ok(self.0.run()?.names.get(path) == Some(&self.1))
-        }
-        fn length(&self) -> io::Result<u64> {
-            Ok(self.0.run()?.inodes[self.1].live.len() as u64)
-        }
-        fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<()> {
-            let fs = self.0.run()?;
-            let end = offset as usize + buffer.len();
-            let found = fs.inodes[self.1].live.get(offset as usize..end);
-            buffer.copy_from_slice(found.ok_or(ErrorKind::UnexpectedEof)?);
-            Ok(())
-        }
-        fn write_at(&self, data: &[u8], offset: u64) -> io::Result<()> {
-            let hit = self.0.hit(true);
-            let kept = match hit {
-                None => data.len(),
-                Some(Mode::Stop) => 0,
-                Some(_) => data.len() / 2,
-            };
-            if kept > 0 {
-                let mut fs = self.0.fs.lock().unwrap();
-                fs.write(self.1, offset as usize, Some(&data[..kept]));
-            }
-            hit.map_or(Ok(()), |_| Err(io::Error::other("injected")))
-        }
-        fn sync(&self) -> io::Result<()> {
-            let hit = self.0.hit(true);
-            if hit.is_none() || hit == Some(Mode::Fail) {
-                self.0.fs.lock().unwrap().sync(self.1, hit.is_none());
-            }
-            hit.map_or(Ok(()), |_| Err(io::Error::other("injected")))
-        }
-        fn truncate(&self, length: u64) -> io::Result<()> {
-            if self.0.hit(true).is_some() {
-                return Err(io::Error::other("injected"));
-            }
-            let mut fs = self.0.fs.lock().unwrap();
-            fs.write(self.1, length as usize, None);
-            Ok(())
-        }
-        fn keep_owner_and_mode(&self, path: &Path) -> io::Result<()> {
-            self.0.run()?.find(path).map(drop)
-        }
-    }
+    use crate::sim::{FAULTS, Image, Loss, Sim};
 
     const ID: DatabaseId = DatabaseId([1; 16]);
     const ROWS: u64 = 20;
     /// The identity of the commit that is stopped or failed.
     const DOUBTFUL: u8 = 3;
+
+    fn init(disk: &Sim) -> Result<Store, Error> {
+        let vfs = Arc::new(disk.clone());
+        Store::init(vfs, Path::new("/db"), Default::default(), ID)
+    }
+
+    fn open(disk: &Sim) -> Result<Store, Error> {
+        Store::open(Arc::new(disk.clone()), Path::new("/db"), Default::default())
+    }
 
     /// Identities and revisions that must be there from now on.
     type Acked = Vec<(u8, u64)>;
@@ -500,7 +218,7 @@ mod tests {
 
     /// Every acknowledged revision is there, the doubtful commit is whole or
     /// absent, and the log ends at the opened revision. Returns what was seen.
-    fn check(disk: &Disk, store: &Store, acked: &Acked, case: &str) -> Acked {
+    fn check(disk: &Sim, store: &Store, acked: &Acked, case: &str) -> Acked {
         let mut acked = acked.clone();
         for &(id, revision) in &acked {
             let found = store.committed(TransactionId([id; 16]));
@@ -516,36 +234,31 @@ mod tests {
         assert_eq!(revision, acked.len() as u64, "{case}");
         let rows = revision.saturating_sub(1) * ROWS;
         assert_eq!(root.row_count(TableId(1)), rows, "{case}");
-        let fs = disk.fs();
-        let log = &fs.inodes[fs.names[Path::new("/db/log-00000001")]];
-        assert_eq!(log.live.len() as u64, store.writer().log_end, "{case}");
+        let log = disk.read(Path::new("/db/log-00000001")).unwrap();
+        assert_eq!(log.len() as u64, store.writer().log_end, "{case}");
         acked
     }
 
     /// Opens, commits three times, and reopens after each commit with and
     /// without a power loss.
-    fn commits(fs: &Fs, acked: &Acked, case: &str) {
-        let disk = Disk::new(fs.clone());
-        let store = disk.open().unwrap_or_else(|e| panic!("{case}: {e}"));
+    fn commits(fs: &Sim, acked: &Acked, case: &str) {
+        let disk = fs.crash(None);
+        let store = open(&disk).unwrap_or_else(|e| panic!("{case}: {e}"));
         let mut acked = check(&disk, &store, acked, case);
         for id in 10..13 {
             let revision = commit(&store, id).unwrap_or_else(|e| panic!("{case}: {e}"));
             acked.push((id, revision.0));
             for power in [false, true] {
-                let mut fs = disk.fs();
-                if power {
-                    fs.power_loss();
-                }
-                let disk = Disk::new(fs);
+                let disk = disk.crash(power.then_some(Loss::TOTAL));
                 let case = format!("{case}; after commit {id}, power loss {power}");
-                let store = disk.open().unwrap_or_else(|e| panic!("{case}: {e}"));
+                let store = open(&disk).unwrap_or_else(|e| panic!("{case}: {e}"));
                 check(&disk, &store, &acked, &case);
             }
         }
     }
 
     /// A disk state, what must be there, and whether init was reported.
-    type State3 = (Fs, Acked, bool);
+    type State3 = (Image, Acked, bool);
 
     #[derive(Default)]
     struct Seen {
@@ -553,40 +266,38 @@ mod tests {
         reopened: Vec<State3>,
     }
 
-    fn new_state(seen: &mut Vec<State3>, fs: &Fs, acked: &Acked, made: bool) -> bool {
+    fn new_state(seen: &mut Vec<State3>, fs: &Sim, acked: &Acked, made: bool) -> bool {
+        let fs = fs.image();
         let new = !seen
             .iter()
-            .any(|(f, a, m)| f == fs && a == acked && *m == made);
+            .any(|(f, a, m)| *f == fs && a == acked && *m == made);
         if new {
-            seen.push((fs.clone(), acked.clone(), made));
+            seen.push((fs, acked.clone(), made));
         }
         new
     }
 
     /// From what a stopped or failed init or commit left: open, itself stopped
     /// or failed at every file operation, and then three commits.
-    fn recovers(left: &Fs, acked: &Acked, made: bool, seen: &mut Seen, case: &str) {
+    fn recovers(left: &Sim, acked: &Acked, made: bool, seen: &mut Seen, case: &str) {
         for power in [false, true] {
-            let mut fs = left.clone();
-            if power {
-                fs.power_loss();
-            }
+            let fs = left.crash(power.then_some(Loss::TOTAL));
             if !new_state(&mut seen.stopped, &fs, acked, made) {
                 continue;
             }
             let case = format!("{case}, power loss {power}");
             // Only an init that was never reported may leave no database.
-            if let Err(error) = Disk::new(fs.clone()).open() {
+            if let Err(error) = open(&fs.crash(None)) {
                 let unfinished = !made && error.code == ErrorCode::NotADatabase;
                 assert!(unfinished, "{case}: {error}");
                 continue;
             }
             commits(&fs, acked, &case);
-            for mode in MODES {
+            for mode in FAULTS {
                 for after in 0.. {
-                    let disk = Disk::new(fs.clone());
+                    let disk = fs.crash(None);
                     disk.arm(after, mode);
-                    let opened = disk.open();
+                    let opened = open(&disk);
                     let fired = disk.disarm().fired;
                     let case = format!("{case}; open {mode:?} at {after}");
                     let acked = match &opened {
@@ -599,17 +310,14 @@ mod tests {
                     };
                     let opened = opened.map(drop);
                     for power in [false, true] {
-                        let mut fs = disk.fs();
-                        if power {
-                            fs.power_loss();
-                        }
+                        let fs = disk.crash(power.then_some(Loss::TOTAL));
                         if !new_state(&mut seen.reopened, &fs, &acked, made) {
                             continue;
                         }
                         // Still nothing was reported for this init.
                         if !made
                             && opened.is_err()
-                            && matches!(Disk::new(fs.clone()).open(),
+                            && matches!(open(&fs.crash(None)),
                                 Err(e) if e.code == ErrorCode::NotADatabase)
                         {
                             continue;
@@ -627,21 +335,20 @@ mod tests {
 
     /// A third commit whose record was never written, over a slot longer than a record.
     fn long_slot(seen: &mut Seen) {
-        let disk = Disk::default();
-        let store = disk.init().unwrap();
+        let disk = Sim::new();
+        let store = init(&disk).unwrap();
         let mut acked = Vec::new();
         for id in [1, 2] {
             acked.push((id, commit(&store, id).unwrap().0));
         }
-        let before = disk.fs();
+        let before = disk.crash(None);
         commit(&store, DOUBTFUL).unwrap();
         let slot = FRONTIER[(store.writer().sequence % 2) as usize];
-        let slot = before.names[&Path::new("/db").join(slot)];
-        let mut fs = disk.fs();
-        let mut bytes = before.inodes[slot].live.clone();
+        let slot = Path::new("/db").join(slot);
+        let fs = disk.crash(None);
+        let mut bytes = before.read(&slot).unwrap();
         bytes.resize(2 * bytes.len() + 1, 0);
-        fs.inodes[slot].live = bytes.clone();
-        fs.inodes[slot].durable = bytes;
+        fs.put(&slot, &bytes);
         recovers(&fs, &acked, true, seen, "a long slot");
     }
 
@@ -649,23 +356,23 @@ mod tests {
     fn reopened_store_survives_power_loss() {
         let mut seen = Seen::default();
         long_slot(&mut seen);
-        for mode in MODES {
+        for mode in FAULTS {
             for after in 0.. {
-                let disk = Disk::default();
+                let disk = Sim::new();
                 disk.arm(after, mode);
-                let made = disk.init().is_ok();
+                let made = init(&disk).is_ok();
                 let fired = disk.disarm().fired;
                 let case = format!("init {mode:?} at {after}");
-                recovers(&disk.fs(), &Vec::new(), made, &mut seen, &case);
+                recovers(&disk, &Vec::new(), made, &mut seen, &case);
                 if !fired {
                     break;
                 }
             }
         }
-        for mode in MODES {
+        for mode in FAULTS {
             for after in 0.. {
-                let disk = Disk::default();
-                let store = disk.init().unwrap();
+                let disk = Sim::new();
+                let store = init(&disk).unwrap();
                 let mut acked = Vec::new();
                 for id in [1, 2] {
                     acked.push((id, commit(&store, id).unwrap().0));
@@ -691,7 +398,7 @@ mod tests {
                     }
                 }
                 drop(store);
-                recovers(&disk.fs(), &acked, true, &mut seen, &case);
+                recovers(&disk, &acked, true, &mut seen, &case);
                 if !fault.fired {
                     break;
                 }
@@ -748,7 +455,7 @@ mod tests {
         store.commit(id, staged).map(drop)
     }
 
-    fn within(disk: &Disk, max: u64, new: bool) -> Result<Store, Error> {
+    fn within(disk: &Sim, max: u64, new: bool) -> Result<Store, Error> {
         let (vfs, path) = (Arc::new(disk.clone()), Path::new("/db"));
         let limits = crate::StoreLimits {
             max_store_bytes: max,
@@ -770,7 +477,7 @@ mod tests {
         );
     }
 
-    fn corrupt(disk: &Disk, max: u64) {
+    fn corrupt(disk: &Sim, max: u64) {
         let error = within(disk, max, false).err().expect("above the limit");
         assert_eq!(error.code, ErrorCode::Corrupt, "{error}");
         assert!(error.message.contains("MAX_STORE_BYTES"), "{error}");
@@ -789,15 +496,15 @@ mod tests {
     }
 
     /// A store at `max` holding one table and no rows.
-    fn created(max: u64, create: Change) -> (Disk, Store) {
-        let disk = Disk::default();
+    fn created(max: u64, create: Change) -> (Sim, Store) {
+        let disk = Sim::new();
         let store = within(&disk, max, true).unwrap();
         write(&store, Some(create), 1, &[]).unwrap();
         (disk, store)
     }
 
     /// `rows` fill the limit to the byte: the store opens again at it and not below it.
-    fn fills(disk: Disk, store: Store, max: u64, rows: &[Vec<Value>]) {
+    fn fills(disk: Sim, store: Store, max: u64, rows: &[Vec<Value>]) {
         write(&store, None, 1, rows).unwrap();
         drop(store);
         assert_eq!(within(&disk, max, false).unwrap().root().bytes(), max);
@@ -985,7 +692,7 @@ mod tests {
         let max = entry(1, 0) + 256 + 3 * 128 + 100_000;
         let (_, store) = created(max, checked(1, &large));
         assert_eq!(store.root().bytes(), max);
-        let disk = Disk::default();
+        let disk = Sim::new();
         full(&within(&disk, max - 1, true).unwrap(), checked(1, &large));
 
         // A rename is charged by the difference of the names.
@@ -1213,7 +920,7 @@ mod tests {
             } else {
                 limits::MAX_STORE_BYTES
             };
-            let disk = Disk::default();
+            let disk = Sim::new();
             let mut store = within(&disk, max, true).unwrap();
             let mut staged = Staged::new(&store.root());
             let mut unique = 0;
@@ -1294,7 +1001,7 @@ mod tests {
         assert!(done.values().all(|&n| n > 50), "{done:?}");
 
         // One statement that fills more than one row block.
-        let disk = Disk::default();
+        let disk = Sim::new();
         let store = within(&disk, limits::MAX_STORE_BYTES, true).unwrap();
         let create = table(1, 1, DataType::BigInt, 0);
         let rows = vec![vec![Value::Null]; boundsdb_wal::MAX_BATCH + 1];

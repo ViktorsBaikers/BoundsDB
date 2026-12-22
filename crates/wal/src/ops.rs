@@ -195,6 +195,33 @@ pub fn encoded_len(op: &Op) -> usize {
     }
 }
 
+/// Appends an `InsertRows` up to its values: tag, payload length, table, codec,
+/// first row ID, the columns and the row count. The `rows` rows of
+/// `value_bytes` encoded bytes have to follow.
+pub fn encode_rows_prefix(
+    table: TableId,
+    first_row_id: u64,
+    columns: impl ExactSizeIterator<Item = (FieldId, DataType)>,
+    rows: usize,
+    value_bytes: usize,
+    out: &mut Vec<u8>,
+) {
+    out.push(6);
+    put_u32(
+        out,
+        (RowBlock::header_len(columns.len()) + value_bytes) as u32,
+    );
+    put_u32(out, table.0);
+    out.push(0);
+    put_u64(out, first_row_id);
+    put_u16(out, columns.len());
+    for (field, data_type) in columns {
+        put_u32(out, field.0);
+        out.extend_from_slice(&data_type.code());
+    }
+    put_u32(out, rows as u32);
+}
+
 /// Appends `tag, length, payload`.
 pub fn encode_op(op: &Op, out: &mut Vec<u8>) {
     let tag = match op {
@@ -203,7 +230,12 @@ pub fn encode_op(op: &Op, out: &mut Vec<u8>) {
         Op::Change(Change::RenameTable(..)) => 3,
         Op::Change(Change::RenameColumn(..)) => 4,
         Op::Change(Change::DropColumn(..)) => 5,
-        Op::InsertRows { .. } => 6,
+        Op::InsertRows { table, rows } => {
+            let values = rows.values.iter().map(Value::encoded_len).sum();
+            let columns = rows.fields.iter().copied().zip(rows.types.iter().copied());
+            encode_rows_prefix(*table, rows.first_row_id, columns, rows.len(), values, out);
+            return rows.values.iter().for_each(|value| value.encode(out));
+        }
         Op::Identities(_) => 7,
         Op::Counters { .. } => 8,
     };
@@ -228,18 +260,7 @@ pub fn encode_op(op: &Op, out: &mut Vec<u8>) {
             put_u32(out, id.0);
             put_u32(out, field.0);
         }
-        Op::InsertRows { table, rows } => {
-            put_u32(out, table.0);
-            out.push(0);
-            put_u64(out, rows.first_row_id);
-            put_u16(out, rows.fields.len());
-            for (field, data_type) in rows.fields.iter().zip(&rows.types) {
-                put_u32(out, field.0);
-                out.extend_from_slice(&data_type.code());
-            }
-            put_u32(out, rows.len() as u32);
-            rows.values.iter().for_each(|value| value.encode(out));
-        }
+        Op::InsertRows { .. } => unreachable!("written above"),
         Op::Identities(pairs) => {
             put_u32(out, pairs.len() as u32);
             for (id, revision) in pairs {

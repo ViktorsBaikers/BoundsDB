@@ -3,67 +3,50 @@ use std::fmt::Display;
 use std::fs::TryLockError;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::thread;
-use std::time::{Duration, Instant};
 
 use boundsdb_types::{DatabaseId, Digest, Error, ErrorCode, Revision, limits};
 use boundsdb_wal::{
-    FRONTIER_BYTES, Frontier, LOG_HEADER_BYTES, LogHeader, MIN_FRAME_BYTES, classify,
+    FRAME_HEADER_BYTES, FRONTIER_BYTES, FrameHeader, Frontier, LOG_HEADER_BYTES, LogHeader,
+    MIN_FRAME_BYTES, classify,
 };
 
 use crate::boot::{self, BOOT_BYTES, Boot};
+use crate::checkpoint::{self, TMP_CHECKPOINT};
 use crate::commit::Writer;
 use crate::notice::{self, MAX_NOTICES_BYTES};
-use crate::replay::{apply_frame, replay};
+use crate::replay::{Mark, Replay};
 use crate::{Notice, NoticeKind, Root, Vfs, VfsFile};
 
-const LOCK: &str = "LOCK";
-const BOOT: [&str; 2] = ["boot-0", "boot-1"];
+pub(crate) const LOCK: &str = "LOCK";
+pub(crate) const BOOT: [&str; 2] = ["boot-0", "boot-1"];
 pub(crate) const FRONTIER: [&str; 2] = ["frontier-0", "frontier-1"];
 pub(crate) const LOG: &str = "log-00000001";
-const NOTICES: &str = "notices";
+pub(crate) const NOTICES: &str = "notices";
 const REQUIRED: [&str; 6] = [LOCK, BOOT[0], BOOT[1], FRONTIER[0], FRONTIER[1], LOG];
-const CHECKPOINT: &str = "checkpoint-";
-const TMP_BOOT: &str = "tmp-boot";
-const TMP_NOTICES: &str = "tmp-notices";
+pub(crate) const TMP_BOOT: &str = "tmp-boot";
+pub(crate) const TMP_NOTICES: &str = "tmp-notices";
 const TMP_FRONTIER: &str = "tmp-frontier";
-const HEADER_END: u64 = LOG_HEADER_BYTES as u64;
-pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(1);
+const TEMPORARY: [&str; 4] = [TMP_BOOT, TMP_NOTICES, TMP_CHECKPOINT, TMP_FRONTIER];
+pub(crate) const HEADER_END: u64 = LOG_HEADER_BYTES as u64;
 
-type Lock = Box<dyn VfsFile>;
+pub(crate) type Lock = Box<dyn VfsFile>;
 
 /// What an init or open found in the store.
 pub(crate) struct Opened {
     pub database_id: DatabaseId,
     pub root: Root,
     pub writer: Writer,
-    pub notices: Vec<Notice>,
+    /// What this open found.
+    pub found: Vec<Notice>,
+    /// Every stored notice, oldest first, `found` included.
+    pub stored: Vec<Notice>,
 }
 
-fn io_error(what: impl Display, error: io::Error) -> Error {
+pub(crate) fn io_error(what: impl Display, error: io::Error) -> Error {
     Error::new(ErrorCode::IoError, format!("cannot {what}: {error}"))
 }
 
-fn invalid(path: &Path, why: &str) -> Error {
-    let message = format!("{} {why}", path.display());
-    Error::new(ErrorCode::InvalidArgument, message)
-}
-
-fn not_empty(path: &Path) -> Error {
-    let message = format!("{} is not empty", path.display());
-    Error::new(ErrorCode::NotEmpty, message)
-}
-
-/// Init replaces no file. Unlike every other failure after `LOCK`, this one names no `doctor` step.
-fn taken(path: &Path) -> Error {
-    let message = format!(
-        "{} exists already and init replaces no file; use a path that does not exist yet",
-        path.display()
-    );
-    Error::new(ErrorCode::NotEmpty, message)
-}
-
-fn corrupt(file: &str, what: impl Display) -> Error {
+pub(crate) fn corrupt(file: &str, what: impl Display) -> Error {
     Error::new(ErrorCode::Corrupt, format!("{file}: {what}")).with("file", file)
 }
 
@@ -71,21 +54,7 @@ fn corrupt_at(file: &str, offset: u64, what: &str) -> Error {
     corrupt(file, format!("{what} at offset {offset}")).with("offset", offset)
 }
 
-/// The `doctor` step of a message. A path that is not UTF-8 gets no command,
-/// because the printed one would name another directory.
-pub fn doctor_step(path: &Path) -> String {
-    let Some(path) = path.to_str() else {
-        return "run `boundsdb doctor` on the directory given to init".into();
-    };
-    let word = if cfg!(windows) {
-        format!("\"{path}\"")
-    } else {
-        format!("'{}'", path.replace('\'', "'\\''"))
-    };
-    format!("run `boundsdb doctor {word}`")
-}
-
-fn take(lock: &dyn VfsFile, dir: &Path) -> Result<(), Error> {
+pub(crate) fn take(lock: &dyn VfsFile, dir: &Path) -> Result<(), Error> {
     lock.try_lock().map_err(|error| match error {
         TryLockError::WouldBlock => Error::new(
             ErrorCode::DbBusy,
@@ -104,19 +73,6 @@ fn read(vfs: &dyn Vfs, dir: &Path, name: &str, max: usize) -> io::Result<(Vec<u8
     Ok((bytes, length))
 }
 
-/// An opener that locks a new `LOCK` finds no store and lets go.
-fn take_new(lock: &dyn VfsFile, dir: &Path, wait: Duration) -> Result<(), Error> {
-    let start = Instant::now();
-    loop {
-        match take(lock, dir) {
-            Err(error) if error.code == ErrorCode::DbBusy && start.elapsed() < wait => {
-                thread::sleep(Duration::from_millis(10));
-            }
-            taken => return taken,
-        }
-    }
-}
-
 fn absent_or_damaged(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -124,7 +80,7 @@ fn absent_or_damaged(error: &io::Error) -> bool {
     )
 }
 
-fn unreadable(dir: &Path, name: &str, error: io::Error) -> Error {
+pub(crate) fn unreadable(dir: &Path, name: &str, error: io::Error) -> Error {
     io_error(format!("read {}", dir.join(name).display()), error).with("file", name)
 }
 
@@ -185,155 +141,9 @@ fn matches_header(record: &Frontier, digest: Digest) -> bool {
     (record.revision, record.log_end, record.frame_digest) == (Revision(0), HEADER_END, digest)
 }
 
-fn put(vfs: &dyn Vfs, dir: &Path, name: &str, bytes: &[u8]) -> Result<(), Error> {
-    let path = dir.join(name);
-    let written = vfs.create(&path).and_then(|file| {
-        file.write_at(bytes, 0)?;
-        file.sync()
-    });
-    written.map_err(|error| match error.kind() {
-        ErrorKind::AlreadyExists => taken(&path),
-        _ => io_error(format!("write {}", path.display()), error),
-    })
-}
-
-fn put_renamed(
-    vfs: &dyn Vfs,
-    dir: &Path,
-    temporary: &str,
-    name: &str,
-    bytes: &[u8],
-) -> Result<(), Error> {
-    put(vfs, dir, temporary, bytes)?;
-    let names = vfs
-        .list(dir)
-        .map_err(|error| io_error(format!("list {}", dir.display()), error))?;
-    // Ignoring case, as macOS and Windows may when the rename replaces.
-    if names.iter().any(|entry| entry.eq_ignore_ascii_case(name)) {
-        return Err(taken(&dir.join(name)));
-    }
-    vfs.rename(&dir.join(temporary), &dir.join(name))
-        .map_err(|error| io_error(format!("rename {temporary} to {name}"), error))
-}
-
-fn sync_dir(vfs: &dyn Vfs, dir: &Path) -> Result<(), Error> {
+pub(crate) fn sync_dir(vfs: &dyn Vfs, dir: &Path) -> Result<(), Error> {
     vfs.sync_dir(dir)
         .map_err(|error| io_error(format!("sync the directory {}", dir.display()), error))
-}
-
-pub(crate) fn init(
-    vfs: &dyn Vfs,
-    path: &Path,
-    database_id: DatabaseId,
-    lock_wait: Duration,
-) -> Result<(Lock, PathBuf, Opened), Error> {
-    let resolved = match vfs.resolve(path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            let name = path
-                .file_name()
-                .ok_or_else(|| invalid(path, "does not name a directory"))?;
-            let parent = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            vfs.resolve(parent).map(|parent| parent.join(name))
-        }
-        resolved => resolved,
-    };
-    let dir = resolved.map_err(|error| match error.kind() {
-        ErrorKind::NotFound | ErrorKind::NotADirectory => {
-            invalid(path, "has no existing parent directory")
-        }
-        _ => io_error(format!("resolve {}", path.display()), error),
-    })?;
-    let Some(parent) = dir.parent() else {
-        return Err(invalid(&dir, "cannot hold a database"));
-    };
-
-    let existed = match vfs.create_dir(&dir) {
-        Ok(()) => false,
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => true,
-        Err(error) => return Err(io_error(format!("create {}", dir.display()), error)),
-    };
-    if existed {
-        match vfs.list(&dir) {
-            Ok(names) if names.is_empty() => {}
-            Ok(_) => return Err(not_empty(&dir)),
-            // `NotFound` here is a link to nothing.
-            Err(error)
-                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
-            {
-                return Err(invalid(&dir, "is not a directory"));
-            }
-            Err(error) => return Err(io_error(format!("list {}", dir.display()), error)),
-        }
-    }
-
-    let lock = vfs
-        .create(&dir.join(LOCK))
-        .map_err(|error| match error.kind() {
-            ErrorKind::AlreadyExists => not_empty(&dir),
-            _ => io_error(format!("create LOCK in {}", dir.display()), error),
-        })?;
-    let unfinished = |mut error: Error| {
-        if error.code != ErrorCode::NotEmpty {
-            let step = doctor_step(&dir);
-            error.message += &format!("; init did not finish, {step} next");
-        }
-        error
-    };
-    take_new(&*lock, &dir, lock_wait).map_err(unfinished)?;
-    let opened = fill(vfs, parent, &dir, database_id).map_err(unfinished)?;
-    Ok((lock, dir, opened))
-}
-
-/// Writes every store file of a locked, empty directory.
-fn fill(
-    vfs: &dyn Vfs,
-    parent: &Path,
-    dir: &Path,
-    database_id: DatabaseId,
-) -> Result<Opened, Error> {
-    sync_dir(vfs, dir)?;
-
-    let header = LogHeader { database_id }.encode();
-    put(vfs, dir, LOG, &header)?;
-    let (_, header_digest) = LogHeader::decode(&header).expect("an encoded header decodes");
-    for (sequence, name) in (0..).zip(FRONTIER) {
-        let record = Frontier {
-            database_id,
-            sequence,
-            revision: Revision(0),
-            log_end: HEADER_END,
-            frame_digest: header_digest,
-        };
-        put(vfs, dir, name, &record.encode())?;
-    }
-    let none = notice::encode(database_id, &[]);
-    put_renamed(vfs, dir, TMP_NOTICES, NOTICES, &none)?;
-    sync_dir(vfs, dir)?;
-    // Boot slots come last: a store whose parent entry is not durable has none.
-    sync_dir(vfs, parent).map_err(|mut error| {
-        error.message += "; a new store in that parent needs a path that does not exist yet";
-        error
-    })?;
-    for (generation, name) in (0..).zip(BOOT) {
-        let slot = Boot {
-            database_id,
-            generation,
-            checkpoint_revision: Revision(0),
-            checkpoint_length: 0,
-            checkpoint_digest: [0; 32],
-        };
-        put_renamed(vfs, dir, TMP_BOOT, name, &slot.encode())?;
-        sync_dir(vfs, dir)?;
-    }
-    // Not CORRUPT: a new database has no copy to restore.
-    let verified = verify(vfs, dir, limits::MAX_STORE_BYTES).map_err(|mut error| {
-        error.code = ErrorCode::IoError;
-        error
-    });
-    Ok(verified?.0)
 }
 
 /// The `LOCK` file, held once opened, its length and the names beside it. The
@@ -371,7 +181,7 @@ fn lock_and_list(vfs: &dyn Vfs, dir: &Path) -> Result<Option<Locked>, Error> {
     Ok(Some((lock, lock_length, names)))
 }
 
-/// Open steps 1 to 6 and 8 to 10. Every refusal comes before the first write.
+/// Open steps 1 to 10. Every refusal comes before the first write.
 pub(crate) fn open(
     vfs: &dyn Vfs,
     path: &Path,
@@ -423,14 +233,22 @@ fn is_store_name(name: &str) -> bool {
     REQUIRED.contains(&name)
         || matches!(
             name,
-            NOTICES | TMP_BOOT | TMP_NOTICES | "tmp-checkpoint" | TMP_FRONTIER
+            NOTICES | TMP_BOOT | TMP_NOTICES | TMP_CHECKPOINT | TMP_FRONTIER
         )
-        || name.strip_prefix(CHECKPOINT).is_some_and(|generation| {
-            generation.len() == 16
-                && generation
-                    .bytes()
-                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        })
+        || is_checkpoint_name(name)
+}
+
+fn is_checkpoint_name(name: &str) -> bool {
+    checkpoint_generation(name).is_some()
+}
+
+fn checkpoint_generation(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix(checkpoint::PREFIX)?;
+    let hex = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    if digits.len() != 16 || !digits.bytes().all(hex) {
+        return None;
+    }
+    u64::from_str_radix(digits, 16).ok()
 }
 
 /// Judges a directory in which a required file is missing.
@@ -446,7 +264,7 @@ fn judge(
     let ours = |name: &Option<&str>| name.is_some_and(is_store_name);
     let checkpoints = || {
         let all = names.iter().flatten().copied();
-        all.filter(|name| name.starts_with(CHECKPOINT) && is_store_name(name))
+        all.filter(|name| is_checkpoint_name(name))
     };
     let starts = |name: &str, magic: &[u8; 8]| {
         probe(vfs, dir, name, 8).map(|found| found.is_some_and(|(bytes, _)| bytes == magic))
@@ -477,7 +295,7 @@ fn judge(
     if unfinished {
         let message = format!(
             "{}: init did not finish or is still running; run `boundsdb doctor` again when it \
-             may be running, otherwise use a path that does not exist yet",
+             may be running, otherwise use a path outside this directory that does not exist yet",
             dir.display()
         );
         return Ok(Error::new(ErrorCode::NotADatabase, message));
@@ -496,6 +314,7 @@ fn init_can_leave(vfs: &dyn Vfs, dir: &Path, names: &[Option<&str>]) -> Result<b
         NOTICES,
         TMP_NOTICES,
         TMP_BOOT,
+        TMP_FRONTIER,
     ];
     let created = |name| name == LOCK || BOOT.contains(&name) || others.contains(&name);
     if !names.iter().all(|name| name.is_some_and(created)) {
@@ -560,20 +379,29 @@ fn written_slot(vfs: &dyn Vfs, dir: &Path, index: usize) -> Result<Option<Databa
     Ok(Some(slot.database_id))
 }
 
-/// What open steps 8 to 10 write.
-struct Repair {
+/// What open steps 7 to 10 write.
+pub(crate) struct Repair {
+    /// The new `notices` file, when this open found something.
+    notices: Option<Vec<u8>>,
     /// Whether bytes follow the last accepted frame.
     tail: bool,
     /// The offset and bytes of the frame opened beyond the newest record.
     frame: Option<(u64, Vec<u8>)>,
     /// The record of the opened frame, or else the newest readable one.
     record: Frontier,
-    /// The newest boot slot.
-    boot: Boot,
+    /// Both boot slots, the newest first.
+    boots: [Boot; 2],
+}
+
+pub(crate) fn remove_if_there(vfs: &dyn Vfs, path: &Path) -> io::Result<()> {
+    match vfs.remove(path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 /// Replaces `name` with a durable copy. A leftover `temporary` is overwritten.
-fn replace(
+pub(crate) fn replace(
     vfs: &dyn Vfs,
     dir: &Path,
     temporary: &str,
@@ -582,16 +410,20 @@ fn replace(
 ) -> Result<(), Error> {
     let from = dir.join(temporary);
     // Removed, not truncated: a link left here must not redirect the write.
-    let cleared = match vfs.remove(&from) {
-        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
-    };
+    let cleared = remove_if_there(vfs, &from);
     let name = dir.join(name);
     cleared
         .and_then(|()| vfs.create_private(&from))
         .and_then(|file| {
             // Before the sync, which then saves these too.
-            file.keep_owner_and_mode(&name)?;
+            file.keep_owner_and_mode(&name)
+                // A lost `notices` file has no mode to keep: the log's will do.
+                .or_else(|error| match error.kind() {
+                    ErrorKind::NotFound | ErrorKind::InvalidData => {
+                        file.keep_owner_and_mode(&dir.join(LOG))
+                    }
+                    _ => Err(error),
+                })?;
             file.write_at(bytes, 0)?;
             file.sync()
         })
@@ -600,20 +432,35 @@ fn replace(
     sync_dir(vfs, dir)
 }
 
-/// Open steps 8 to 10. What this open read is written again, because a sync
+/// Open steps 7 to 10. What this open read is written again, because a sync
 /// that failed earlier may have left it unsaved.
 fn recover(vfs: &dyn Vfs, dir: &Path, repair: Repair) -> Result<(), Error> {
     let Repair {
+        notices,
         tail,
         frame,
         record,
-        boot,
+        boots,
     } = repair;
     let slot = FRONTIER[(record.sequence % 2) as usize];
     let at = |name: &str| {
         let what = format!("write {}", dir.join(name).display());
         move |error| io_error(what, error)
     };
+    // No boot slot names these, and on a full disk they can hold the space
+    // that the writes below need.
+    if let Ok(names) = vfs.list(dir) {
+        for name in names.iter().filter_map(|name| name.to_str()) {
+            let above = checkpoint_generation(name).is_some_and(|g| g > boots[0].generation);
+            if name == TMP_CHECKPOINT || above {
+                let _ = vfs.remove(&dir.join(name));
+            }
+        }
+    }
+    // Stored before the tail is cut, after which it could not be found again.
+    if let Some(bytes) = notices {
+        replace(vfs, dir, TMP_NOTICES, NOTICES, &bytes)?;
+    }
     let log = vfs.open(&dir.join(LOG)).map_err(at(LOG))?;
     if tail {
         log.truncate(record.log_end)
@@ -622,7 +469,12 @@ fn recover(vfs: &dyn Vfs, dir: &Path, repair: Repair) -> Result<(), Error> {
     }
     match frame {
         Some((offset, bytes)) => {
+            let end = offset + bytes.len() as u64;
+            // One byte more and back, so that the length is saved again too: a
+            // failed sync can lose it like a page.
             log.write_at(&bytes, offset)
+                .and_then(|()| log.write_at(&[0], end))
+                .and_then(|()| log.truncate(end))
                 .and_then(|()| log.sync())
                 .map_err(at(LOG))?;
             vfs.open(&dir.join(slot))
@@ -636,20 +488,36 @@ fn recover(vfs: &dyn Vfs, dir: &Path, repair: Repair) -> Result<(), Error> {
         }
         None => replace(vfs, dir, TMP_FRONTIER, slot, &record.encode())?,
     }
-    let name = BOOT[(boot.generation % 2) as usize];
-    replace(vfs, dir, TMP_BOOT, name, &boot.encode())
+    let name = BOOT[(boots[0].generation % 2) as usize];
+    replace(vfs, dir, TMP_BOOT, name, &boots[0].encode())?;
+
+    // Only now is it sure which checkpoints the boot slots name.
+    let named: Vec<String> = boots
+        .iter()
+        .filter(|slot| names_checkpoint(slot))
+        .map(|slot| checkpoint::name(slot.generation))
+        .collect();
+    let names = vfs
+        .list(dir)
+        .map_err(|error| io_error(format!("list {}", dir.display()), error))?;
+    for name in names.iter().filter_map(|name| name.to_str()) {
+        let left = TEMPORARY.contains(&name)
+            || (is_checkpoint_name(name) && !named.iter().any(|kept| kept == name));
+        if left {
+            let path = dir.join(name);
+            remove_if_there(vfs, &path)
+                .map_err(|error| io_error(format!("remove {}", path.display()), error))?;
+        }
+    }
+    Ok(())
 }
 
-/// Open steps 2 to 6 for a store without a checkpoint. No file is changed.
-fn verify(vfs: &dyn Vfs, dir: &Path, max_bytes: u64) -> Result<(Opened, Repair), Error> {
+/// Open steps 2 to 6. No file is changed.
+pub(crate) fn verify(vfs: &dyn Vfs, dir: &Path, max_bytes: u64) -> Result<(Opened, Repair), Error> {
     let slot = |index: usize| {
         let name = BOOT[index];
         let (bytes, length) = load(vfs, dir, name, BOOT_BYTES)?;
-        let slot = boot_slot(&bytes, length, index).ok_or_else(|| corrupt(name, "is damaged"))?;
-        if names_checkpoint(&slot) {
-            return Err(corrupt(name, "names a checkpoint that cannot be verified"));
-        }
-        Ok(slot)
+        boot_slot(&bytes, length, index).ok_or_else(|| corrupt(name, "is damaged"))
     };
     let (first, second) = (slot(0)?, slot(1)?);
     let database_id = first.database_id;
@@ -661,6 +529,15 @@ fn verify(vfs: &dyn Vfs, dir: &Path, max_bytes: u64) -> Result<(Opened, Repair),
             BOOT[1],
             "does not hold the neighbouring generation",
         ));
+    }
+    let boots = if first.generation > second.generation {
+        [first, second]
+    } else {
+        [second, first]
+    };
+    // Far past any store lifetime; the next generation must not overflow.
+    if boots[0].generation > u64::MAX / 2 {
+        return Err(corrupt("boot", "a generation is out of range"));
     }
 
     let record = |index: usize| {
@@ -690,10 +567,10 @@ fn verify(vfs: &dyn Vfs, dir: &Path, max_bytes: u64) -> Result<(Opened, Repair),
     };
     let log = vfs.open(&dir.join(LOG)).map_err(at_log)?;
     let log_bytes = log.length().map_err(at_log)?;
-    let mut read = |offset: u64, length: usize| {
+    let read = |offset: u64, length: usize| {
         let mut bytes = vec![0; length];
         log.read_at(&mut bytes, offset).map_err(at_log)?;
-        Ok(bytes)
+        Ok::<_, Error>(bytes)
     };
     let header = read(0, log_bytes.min(HEADER_END) as usize)?;
     let digest =
@@ -701,22 +578,58 @@ fn verify(vfs: &dyn Vfs, dir: &Path, max_bytes: u64) -> Result<(Opened, Repair),
     if log_bytes < newest.log_end {
         return Err(corrupt_at(LOG, log_bytes, "the log is short"));
     }
-    let (mut root, mut identities) = replay(&mut read, digest, &newest, &records, max_bytes)?;
+
+    // The newest named checkpoint is loaded; the other one is verified.
+    let mark = |record: &Frontier| Mark {
+        revision: record.revision,
+        log_end: record.log_end,
+        digest: record.frame_digest,
+    };
+    let mut wanted: Vec<Mark> = records.iter().flatten().map(mark).collect();
+    let mut loaded = None;
+    for slot in boots.iter().filter(|slot| names_checkpoint(slot)) {
+        let max = loaded.is_none().then_some(max_bytes);
+        let (at, state) = checkpoint::load(vfs, dir, slot, max)?;
+        match state {
+            Some((root, identities)) => loaded = Some((at, root, identities)),
+            None => wanted.push(at),
+        }
+    }
+    let checkpoint_end = loaded.as_ref().map_or(HEADER_END, |(at, ..)| at.log_end);
+
+    let mut replay = Replay::new(digest, loaded, wanted, max_bytes);
+    while replay.at.log_end < newest.log_end {
+        let offset = replay.at.log_end;
+        let fail = |what: &str| corrupt_at(LOG, offset, what);
+        if newest.log_end - offset < MIN_FRAME_BYTES {
+            return Err(fail("a frame is cut short"));
+        }
+        let head = read(offset, FRAME_HEADER_BYTES)?;
+        let header = FrameHeader::decode(&head).ok_or_else(|| fail("a damaged frame header"))?;
+        if header.frame_length() > newest.log_end - offset {
+            return Err(fail("a frame passes the frontier"));
+        }
+        replay.frame(&read(offset, header.frame_length() as usize)?)?;
+    }
+    if replay.at != mark(&newest) {
+        return Err(corrupt_at(LOG, HEADER_END, "no frame matches the frontier"));
+    }
 
     // Two frames of any size fit, and two are enough to refuse.
     let max_frame = MIN_FRAME_BYTES + limits::MAX_TRANSACTION_BYTES as u64;
     let rest = (log_bytes - newest.log_end).min(2 * max_frame);
     let mut after = read(newest.log_end, rest as usize)?;
-    let next = root.revision().0 + 1;
-    let found = classify(&after, newest.frame_digest, Revision(next));
+    let next = Revision(newest.revision.0 + 1);
+    let found = classify(&after, newest.frame_digest, next);
     if found.frames > 1 {
         return Err(corrupt(
             "frontier",
             "two or more frames follow the newest record",
         ));
     }
+    let damaged = records.iter().position(Option::is_none);
     if found.frames == 0
-        && let Some(index) = records.iter().position(Option::is_none)
+        && let Some(index) = damaged
     {
         return Err(corrupt(FRONTIER[index], "the record is damaged"));
     }
@@ -724,63 +637,76 @@ fn verify(vfs: &dyn Vfs, dir: &Path, max_bytes: u64) -> Result<(Opened, Repair),
     let mut frame = None;
     if found.frames == 1 {
         after.truncate(found.length);
-        let log_end = newest.log_end + found.length as u64;
-        if log_end - HEADER_END > limits::MAX_LOG_SINCE_CHECKPOINT {
-            return Err(corrupt_at(LOG, newest.log_end, "more log than the limit"));
-        }
-        let frame_digest = apply_frame(
-            &mut root,
-            &mut identities,
-            &after,
-            newest.log_end,
-            next,
-            newest.frame_digest,
-        )?;
+        replay.frame(&after)?;
         record = Frontier {
             database_id,
             sequence: newest.sequence + 1,
-            revision: Revision(next),
-            log_end,
-            frame_digest,
+            revision: replay.at.revision,
+            log_end: replay.at.log_end,
+            frame_digest: replay.at.digest,
         };
         frame = Some((newest.log_end, after));
     }
-    let repair = Repair {
-        tail: log_bytes > record.log_end,
-        frame,
-        record,
-        boot: if first.generation > second.generation {
-            first
-        } else {
-            second
-        },
-    };
+    let (root, identities) = replay.finish()?;
 
     let (bytes, length) = probe(vfs, dir, NOTICES, MAX_NOTICES_BYTES)?.unwrap_or_default();
-    let notices = notice::decode(&bytes, database_id)
-        .filter(|_| length == bytes.len() as u64)
-        .unwrap_or_else(|| {
-            vec![Notice {
-                kind: NoticeKind::NoticesDamaged,
-                slot: 0,
-                revision: record.revision,
-                offset: 0,
-                length: 0,
-            }]
-        });
+    let stored = notice::decode(&bytes, database_id).filter(|_| length == bytes.len() as u64);
+    let note = |kind, slot, offset, length| Notice {
+        kind,
+        slot,
+        revision: record.revision,
+        offset,
+        length,
+    };
+    let mut found = Vec::new();
+    if stored.is_none() {
+        found.push(note(NoticeKind::NoticesDamaged, 0, 0, 0));
+    }
+    if let Some(index) = damaged {
+        found.push(note(NoticeKind::FrontierRecordDamaged, index as u32, 0, 0));
+    }
+    let tail = log_bytes > record.log_end;
+    if tail {
+        let length = log_bytes - record.log_end;
+        found.push(note(NoticeKind::TailDiscarded, 0, record.log_end, length));
+    }
+    let mut stored = stored.unwrap_or_default();
+    // An open that failed after it stored its notices finds some of them again.
+    // One open finds at most three, so an identical one among the newest three
+    // is not repeated.
+    let newest = stored[stored.len().saturating_sub(3)..].to_vec();
+    stored.extend(found.iter().filter(|notice| !newest.contains(notice)));
+    stored.drain(..stored.len().saturating_sub(notice::MAX_NOTICES));
+    // Written even when nothing was added, so that an unsaved one is saved.
+    let notices = (!found.is_empty()).then(|| notice::encode(database_id, &stored));
+
     let writer = Writer {
         log_end: record.log_end,
-        checkpoint_end: HEADER_END,
+        checkpoint_end,
+        checkpoint_revision: boots
+            .iter()
+            .find(|slot| names_checkpoint(slot))
+            .map_or(Revision(0), |slot| slot.checkpoint_revision),
+        generation: boots[0].generation,
         sequence: record.sequence,
         digest: record.frame_digest,
         identities,
         read_only: false,
+        uncertain: None,
     };
     let opened = Opened {
         database_id,
         root,
         writer,
+        found,
+        stored,
+    };
+    let repair = Repair {
         notices,
+        tail,
+        frame,
+        record,
+        boots,
     };
     Ok((opened, repair))
 }
@@ -793,6 +719,8 @@ mod tests {
 
     use super::*;
     use crate::StdVfs;
+    use crate::init::{LOCK_WAIT, init};
+    use std::time::{Duration, Instant};
 
     type Hook = Box<dyn FnOnce() + Send>;
 
@@ -829,6 +757,11 @@ mod tests {
         /// Runs after the first listing.
         after_list: Mutex<Option<Hook>>,
         directory_renames: AtomicUsize,
+        /// Which listing fails, counted from one.
+        refused_list: usize,
+        lists: AtomicUsize,
+        /// Runs after that rename, counted from one.
+        after_rename: Mutex<Option<(usize, Hook)>>,
         /// Sets owner and group of a new file in place of `fchown`.
         #[cfg(unix)]
         chown: Option<crate::vfs::Chown>,
@@ -975,12 +908,21 @@ mod tests {
             if from.is_dir() {
                 self.directory_renames.fetch_add(1, SeqCst);
             }
-            StdVfs.rename(from, to)
+            StdVfs.rename(from, to)?;
+            let mut after = self.after_rename.lock().unwrap();
+            let done = self.renames.load(SeqCst);
+            if let Some((_, hook)) = after.take_if(|(at, _)| *at == done) {
+                hook();
+            }
+            Ok(())
         }
         fn remove(&self, path: &Path) -> io::Result<()> {
             StdVfs.remove(path)
         }
         fn list(&self, path: &Path) -> io::Result<Vec<OsString>> {
+            if self.lists.fetch_add(1, SeqCst) + 1 == self.refused_list {
+                return Err(io::Error::other("injected"));
+            }
             let names = StdVfs.list(path);
             if let Some(hook) = self.after_list.lock().unwrap().take() {
                 hook();
@@ -1066,7 +1008,7 @@ mod tests {
 
         for (error, store) in [(early, dir), (late, outer.join("db"))] {
             assert_eq!(error.code, ErrorCode::NotADatabase, "{error}");
-            let next = "otherwise use a path that does not exist yet";
+            let next = "otherwise use a path outside this directory that does not exist yet";
             assert!(error.message.ends_with(next), "{error}");
             open(&StdVfs, &store).unwrap();
         }
@@ -1275,18 +1217,19 @@ mod tests {
 
         // A name that init writes, final or temporary, is never replaced.
         let writes = [
-            (LOG, LOG),
-            (FRONTIER[0], FRONTIER[0]),
-            (FRONTIER[1], FRONTIER[1]),
-            (TMP_NOTICES, TMP_NOTICES),
-            (NOTICES, NOTICES),
-            (TMP_BOOT, TMP_BOOT),
-            (BOOT[0], BOOT[0]),
-            (BOOT[1], BOOT[1]),
+            LOCK,
+            LOG,
+            FRONTIER[0],
+            FRONTIER[1],
+            TMP_NOTICES,
+            NOTICES,
+            TMP_BOOT,
+            BOOT[0],
+            BOOT[1],
             // macOS and Windows may take this for `notices`.
-            ("Notices", NOTICES),
+            "Notices",
         ];
-        for (case, (made, named)) in writes.into_iter().enumerate() {
+        for (case, made) in writes.into_iter().enumerate() {
             let dir = temp.0.join(format!("taken-{case}"));
             fs::create_dir(&dir).unwrap();
             let file = dir.join(made);
@@ -1298,13 +1241,44 @@ mod tests {
             };
             let error = refused(init(&vfs, &dir, ID, LOCK_WAIT));
             assert_eq!(error.code, ErrorCode::NotEmpty, "{made}: {error}");
-            let name = dir.join(named).display().to_string();
+            // The entry as it was found, in its own case.
+            let name = dir.join(made).display().to_string();
             assert!(error.message.contains(&name), "{made}: {error}");
+            assert!(error.message.contains("init did not finish"), "{error}");
             let next = "use a path that does not exist yet";
             assert!(error.message.ends_with(next), "{made}: {error}");
             assert!(!error.message.contains("doctor"), "{made}: {error}");
             assert_eq!(fs::read(&file).unwrap(), b"keep", "{made}");
         }
+
+        // A listing before each of the three renames: init made PATH, so each
+        // listing comes before one of them.
+        for failed in 1..=3 {
+            let vfs = Faults {
+                refused_list: failed,
+                ..Faults::default()
+            };
+            let dir = temp.0.join(format!("unlisted-{failed}"));
+            let error = refused(init(&vfs, &dir, ID, LOCK_WAIT));
+            assert_eq!(error.code, ErrorCode::IoError, "{error}");
+            assert!(error.message.contains("cannot list"), "{error}");
+            assert_eq!(vfs.lists.load(SeqCst), failed);
+            assert_eq!(vfs.renames.load(SeqCst), failed - 1);
+        }
+
+        // Between two renames: after `boot-0`, something takes the name `boot-1`.
+        let dir = temp.0.join("between");
+        let file = dir.join(BOOT[1]);
+        let path = file.clone();
+        let appear: Hook = Box::new(move || fs::write(path, "keep").unwrap());
+        let vfs = Faults {
+            after_rename: Mutex::new(Some((2, appear))),
+            ..Faults::default()
+        };
+        let error = refused(init(&vfs, &dir, ID, LOCK_WAIT));
+        assert_eq!(error.code, ErrorCode::NotEmpty, "{error}");
+        assert!(error.message.contains(BOOT[1]), "{error}");
+        assert_eq!(fs::read(&file).unwrap(), b"keep");
     }
 
     #[test]
@@ -1620,12 +1594,7 @@ mod tests {
                 let name = if slots == 0 { "tmp-boot" } else { BOOT[0] };
                 denies(slots, &[(name, &wrong.encode())]);
             }
-            for name in [
-                "tmp-checkpoint",
-                "tmp-frontier",
-                "checkpoint-0000000000000001",
-                "notes.txt",
-            ] {
+            for name in ["tmp-checkpoint", "checkpoint-0000000000000001", "notes.txt"] {
                 denies(slots, &[(name, b"")]);
             }
             for notices in [&noted[..], b"", &longer(&notice::encode(ID, &[]))] {
@@ -1638,6 +1607,14 @@ mod tests {
                 ..record
             };
             denies(slots, &[(FRONTIER[0], &committed.encode())]);
+            // A leftover of an open that replaced the newest record (A5 (b)).
+            denies(slots, &[(TMP_FRONTIER, &committed.encode())]);
+            for bytes in [&record.encode()[..], b""] {
+                let dir = cut(slots);
+                fs::write(dir.join(TMP_FRONTIER), bytes).unwrap();
+                let left = refused(open(&StdVfs, &dir));
+                assert_eq!(left.code, ErrorCode::NotADatabase, "{left}");
+            }
             denies(slots, &[(LOG, &longer(&header(ID)))]);
             let files = [
                 LOG,
@@ -1646,6 +1623,7 @@ mod tests {
                 NOTICES,
                 "tmp-notices",
                 "tmp-boot",
+                TMP_FRONTIER,
             ];
             for name in files {
                 let dir = cut(slots);

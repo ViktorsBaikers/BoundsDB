@@ -1,13 +1,13 @@
 use std::path::Path;
 
-use boundsdb::{Database, Error, Notice, TransactionId};
+use boundsdb::{Error, Notice, TransactionId};
 
 use crate::json::Json;
 
 /// The health of a database and, with `id`, whether it holds that identity.
 pub fn run(path: &Path, id: Option<&str>) -> Result<(), Error> {
     let id = id.map(str::parse::<TransactionId>).transpose()?;
-    let database = Database::open(path)?;
+    let database = crate::open(path)?;
     let found = id
         .map(|id| Ok::<_, Error>((id, database.transaction_status(id)?)))
         .transpose()?;

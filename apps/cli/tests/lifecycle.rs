@@ -41,6 +41,16 @@ fn succeeds(command: &str, path: &Path) -> String {
     out
 }
 
+/// Succeeds with one notice of `kind` on standard error.
+fn warns(path: &Path, kind: &str) -> String {
+    let (exit, out, err) = run(&["doctor"], Some(path));
+    assert_eq!((exit, err.lines().count()), (0, 1), "{out}{err}");
+    let start = "{\"schema\":\"boundsdb.notice/1\",";
+    assert!(err.starts_with(start), "{err}");
+    assert!(err.contains(&format!("\"kind\":\"{kind}\"")), "{err}");
+    out
+}
+
 fn refuses(command: &str, path: &Path, exit: i32, code: &str) -> String {
     let (status, out, err) = run(&[command], Some(path));
     let start = format!("{{\"schema\":\"boundsdb.error/1\",\"code\":\"{code}\",\"message\":");
@@ -151,17 +161,18 @@ fn init_doctor_reopen() {
         let log = path.join("log-00000001");
         let header = fs::read(&log).unwrap();
         fs::write(&log, [header.as_slice(), b"torn"].concat()).unwrap();
-        assert!(succeeds("doctor", &path).contains("\"log_bytes\":\"96\""));
+        assert!(warns(&path, "TAIL_DISCARDED").contains("\"log_bytes\":\"96\""));
         assert_eq!(fs::read(&log).unwrap(), header);
         fs::write(&log, [header.as_slice(), b"BNDSFRAM", &[0; 128]].concat()).unwrap();
-        assert!(succeeds("doctor", &path).contains("\"log_bytes\":\"96\""));
+        assert!(warns(&path, "TAIL_DISCARDED").contains("\"log_bytes\":\"96\""));
         assert_eq!(fs::read(&log).unwrap(), header);
         fs::write(&log, &header[..95]).unwrap();
         assert!(refuses("doctor", &path, 5, "CORRUPT").contains("log-00000001"));
         fs::write(&log, header).unwrap();
 
         patch(&path.join("notices"), 8, 1);
-        assert!(succeeds("doctor", &path).contains("\"kind\":\"NOTICES_DAMAGED\""));
+        let health = warns(&path, "NOTICES_DAMAGED");
+        assert!(health.contains("\"kind\":\"NOTICES_DAMAGED\""), "{health}");
         for name in ["frontier-0", "frontier-1"] {
             let record = fs::read(path.join(name)).unwrap();
             patch(&path.join(name), 40, 1);
@@ -361,7 +372,7 @@ fn unfinished_init_is_named() {
         let name = path.file_name().unwrap().to_str().unwrap();
         let said = format!(
             "{name}: init did not finish or is still running; run `boundsdb doctor` again when \
-             it may be running, otherwise use a path that does not exist yet\""
+             it may be running, otherwise use a path outside this directory that does not exist yet\""
         );
         assert!(message.contains(&said), "{error}");
         assert_eq!(snapshot(path), before);

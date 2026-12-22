@@ -1,18 +1,22 @@
 pub mod boot;
+mod checkpoint;
 mod commit;
+mod init;
 pub mod notice;
 mod open;
 mod replay;
 pub mod root;
+#[cfg(any(test, feature = "fault-injection"))]
+pub mod sim;
 pub mod vfs;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use boundsdb_types::{DatabaseId, Error, ErrorCode, Revision, TransactionId, limits};
-pub use notice::{Notice, NoticeKind};
 #[doc(hidden)]
-pub use open::doctor_step;
+pub use init::doctor_step;
+pub use notice::{Notice, NoticeKind};
 pub use root::{Root, Staged};
 pub use vfs::{StdVfs, Vfs, VfsFile};
 
@@ -68,6 +72,8 @@ pub struct Store {
     limits: StoreLimits,
     database_id: DatabaseId,
     notices: Vec<Notice>,
+    /// Every stored notice; this handle adds none after it opened.
+    stored: Vec<Notice>,
     // Lock order: the writer mutex, then this lock. Readers only clone the root.
     current: RwLock<Arc<Root>>,
     writer: Mutex<commit::Writer>,
@@ -87,7 +93,8 @@ impl Store {
             dir,
             limits,
             database_id: opened.database_id,
-            notices: opened.notices,
+            notices: opened.found,
+            stored: opened.stored,
             current: RwLock::new(Arc::new(opened.root)),
             writer: Mutex::new(opened.writer),
         }
@@ -99,7 +106,7 @@ impl Store {
         limits: StoreLimits,
         database_id: DatabaseId,
     ) -> Result<Store, Error> {
-        let opened = open::init(&*vfs, path, database_id, open::LOCK_WAIT)?;
+        let opened = init::init(&*vfs, path, database_id, init::LOCK_WAIT)?;
         Ok(Store::new(vfs, limits, opened))
     }
 
@@ -119,10 +126,19 @@ impl Store {
         self.writer().identities.get(&id).copied()
     }
 
-    /// Writes the state at the newest revision so that opening replays less.
-    pub fn checkpoint(&self) -> Result<Revision, Error> {
-        let message = "a checkpoint is not supported yet";
-        Err(Error::new(ErrorCode::Unsupported, message))
+    /// The revision that committed `id`. After a commit that failed once its
+    /// write had begun, its identity is `COMMIT_UNKNOWN`, never "not committed".
+    pub fn transaction_status(&self, id: TransactionId) -> Result<Option<Revision>, Error> {
+        let writer = self.writer();
+        if writer.uncertain == Some(id) {
+            let message = format!(
+                "the commit of {id} may or may not be durable; reopen and look it up again"
+            );
+            let mut error = Error::new(ErrorCode::CommitUnknown, message);
+            error.transaction = Some(id);
+            return Err(error);
+        }
+        Ok(writer.identities.get(&id).copied())
     }
 
     pub fn database_id(&self) -> DatabaseId {
@@ -135,16 +151,19 @@ impl Store {
     }
 
     pub fn status(&self) -> Health {
-        let log_bytes = self.writer().log_end;
+        let (log_bytes, checkpoint_revision) = {
+            let writer = self.writer();
+            (writer.log_end, writer.checkpoint_revision)
+        };
         let root = self.root();
         Health {
             database: self.database_id,
             format: "1.0",
             revision: root.revision(),
-            checkpoint_revision: Revision(0),
+            checkpoint_revision,
             log_bytes,
             tables: root.catalog().tables().count() as u64,
-            notices: self.notices.clone(),
+            notices: self.stored.clone(),
         }
     }
 

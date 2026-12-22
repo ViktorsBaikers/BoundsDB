@@ -60,9 +60,11 @@ impl Database {
     }
 
     /// The revision that committed `id`, or `None` when it is not committed.
-    pub fn transaction_status(&self, _id: TransactionId) -> Result<Option<Revision>, Error> {
-        let message = "looking up a transaction identity is not supported yet";
-        Err(Error::new(ErrorCode::Unsupported, message))
+    ///
+    /// After a commit of `id` failed once its write had begun, this handle
+    /// cannot tell and returns `COMMIT_UNKNOWN`: reopen and look it up again.
+    pub fn transaction_status(&self, id: TransactionId) -> Result<Option<Revision>, Error> {
+        self.store.transaction_status(id)
     }
 
     /// Writes the state at the newest revision so that opening replays less.
@@ -70,9 +72,16 @@ impl Database {
         self.store.checkpoint()
     }
 
-    /// Releases the database.
+    /// Writes a checkpoint and releases the database. A database that stopped
+    /// writes is only released.
+    ///
+    /// An `IO_ERROR` from here is about the checkpoint alone: every commit that
+    /// was reported is durable.
     pub fn close(self) -> Result<(), Error> {
-        Ok(())
+        match self.store.checkpoint() {
+            Err(error) if error.code == ErrorCode::ReadOnly => Ok(()),
+            written => written.map(drop),
+        }
     }
 
     /// `init` over a given file system, with lowered limits and a fixed identity.

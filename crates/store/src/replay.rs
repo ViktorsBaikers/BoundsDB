@@ -1,12 +1,11 @@
-//! Applying stored operations, and replaying the log up to the frontier.
+//! Applying stored operations, and replaying the log after a checkpoint.
 
 use std::collections::HashMap;
 
 use boundsdb_catalog::Change;
 use boundsdb_types::{Digest, Error, ErrorCode, Revision, TransactionId, limits};
-use boundsdb_wal::{
-    FRAME_HEADER_BYTES, FrameHeader, Frontier, LOG_HEADER_BYTES, MIN_FRAME_BYTES, Op,
-};
+use boundsdb_wal::frame::open_frame;
+use boundsdb_wal::{LOG_HEADER_BYTES, Op};
 
 use crate::root::{Root, Source};
 
@@ -35,10 +34,17 @@ pub(crate) fn apply(
 ) -> Result<(), Error> {
     match op {
         Op::Change(change) => {
-            if let (Source::Log, Change::CreateTable { next_row_id, .. }) = (source, &change)
-                && *next_row_id != 1
-            {
-                return Err(damaged("a new table does not start at row 1"));
+            if let Change::CreateTable { next_row_id, .. } = &change {
+                match source {
+                    Source::Log if *next_row_id != 1 => {
+                        return Err(damaged("a new table does not start at row 1"));
+                    }
+                    // Far past any store lifetime; the next row IDs must not overflow.
+                    Source::Checkpoint if !(1..=u64::MAX / 2).contains(next_row_id) => {
+                        return Err(damaged("the next row ID of a table is out of range"));
+                    }
+                    _ => {}
+                }
             }
             root.apply_change(&change)
         }
@@ -51,12 +57,9 @@ pub(crate) fn apply(
             }
             Ok(())
         }
-        Op::Counters {
-            next_object_id,
-            catalog_version,
-        } if source == Source::Checkpoint => {
-            root.set_counters(next_object_id, catalog_version);
-            Ok(())
+        // `from_checkpoint` takes the one `Counters` of a checkpoint.
+        Op::Counters { .. } if source == Source::Checkpoint => {
+            Err(damaged("a checkpoint holds two counters"))
         }
         Op::Identities(_) | Op::Counters { .. } => {
             Err(damaged("a checkpoint operation is in the log"))
@@ -66,25 +69,36 @@ pub(crate) fn apply(
 
 /// The state that the operations of a checkpoint describe. The counters, which
 /// come first, are authoritative.
-#[allow(dead_code, reason = "no checkpoint is written yet")]
 pub(crate) fn from_checkpoint(
-    ops: Vec<Op>,
+    ops: impl IntoIterator<Item = Result<Op, Error>>,
     revision: Revision,
+    max_bytes: u64,
 ) -> Result<(Root, Identities), Error> {
-    let Some(&Op::Counters {
+    let mut ops = ops.into_iter();
+    let Some(Op::Counters {
         next_object_id,
         catalog_version,
-    }) = ops.first()
+    }) = ops.next().transpose()?
     else {
         return Err(damaged("a checkpoint does not start with its counters"));
     };
+    // Far past any store lifetime; the next DDL must not overflow.
+    if catalog_version > u64::MAX / 2 {
+        return Err(damaged("the catalog version is out of range"));
+    }
     let mut root = Root::default();
+    root.max_bytes = Some(max_bytes);
     let mut identities = Identities::new();
-    for op in ops.into_iter().skip(1) {
-        if matches!(op, Op::Counters { .. }) {
-            return Err(damaged("a checkpoint holds two counters"));
+    for op in ops {
+        apply(&mut root, &mut identities, op?, Source::Checkpoint)?;
+        // One for each commit: a bound for a hostile file.
+        if identities.len() as u64 > revision.0 {
+            return Err(damaged("more identities than commits"));
         }
-        apply(&mut root, &mut identities, op, Source::Checkpoint)?;
+    }
+    // A later table must not take an ID that is in use.
+    if next_object_id < root.catalog().next_object_id() {
+        return Err(damaged("the object counter is behind the tables"));
     }
     root.set_counters(next_object_id, catalog_version);
     root.revision = revision;
@@ -125,62 +139,122 @@ pub(crate) fn apply_frame(
     Ok(digest)
 }
 
-/// Verifies and applies every frame up to the end that `newest` names, and
-/// requires each readable record to match the frame of its revision. `read`
-/// returns that many bytes of the log, which the caller knows to be long enough.
-/// A row or catalog change that takes the charge above `max_bytes` is refused.
-pub(crate) fn replay(
-    read: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>, Error>,
-    header_digest: Digest,
-    newest: &Frontier,
-    records: &[Option<Frontier>; 2],
-    max_bytes: u64,
-) -> Result<(Root, Identities), Error> {
-    let end = newest.log_end;
-    if end.saturating_sub(HEADER_END) > limits::MAX_LOG_SINCE_CHECKPOINT {
-        return Err(corrupt_at(HEADER_END, "more log than the limit"));
-    }
-    let matches = |record: &Frontier, revision: u64, end: u64, digest: Digest| {
-        (record.revision.0, record.log_end, record.frame_digest) == (revision, end, digest)
-    };
-    let mut matched = records.map(|r| r.is_none_or(|r| matches(&r, 0, HEADER_END, header_digest)));
-    let mut root = Root::default();
-    root.max_bytes = Some(max_bytes);
-    let mut identities = Identities::new();
-    let mut previous = header_digest;
-    let mut offset = HEADER_END;
-    let mut revision = 0;
-    while offset < end {
-        let fail = |what: &str| corrupt_at(offset, what);
-        if end - offset < MIN_FRAME_BYTES {
-            return Err(fail("a frame is cut short"));
-        }
-        let head = read(offset, FRAME_HEADER_BYTES)?;
-        let header = FrameHeader::decode(&head).ok_or_else(|| fail("a damaged frame header"))?;
-        let length = header.frame_length();
-        if length > end - offset {
-            return Err(fail("a frame passes the frontier"));
-        }
-        let bytes = read(offset, length as usize)?;
-        revision += 1;
-        let digest = apply_frame(
-            &mut root,
-            &mut identities,
-            &bytes,
-            offset,
-            revision,
-            previous,
-        )?;
-        offset += length;
-        previous = digest;
-        for (found, record) in matched.iter_mut().zip(records) {
-            *found |= record.is_some_and(|r| matches(&r, revision, offset, digest));
+/// A revision that the log holds, where its frame ends and its digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Mark {
+    pub revision: Revision,
+    pub log_end: u64,
+    pub digest: Digest,
+}
+
+/// The committed state while the log is read from its start. Frames up to the
+/// loaded checkpoint are verified, and later ones are applied to its state.
+pub(crate) struct Replay {
+    pub root: Root,
+    pub identities: Identities,
+    /// The loaded checkpoint, or the log header.
+    pub base: Mark,
+    /// The last frame read.
+    pub at: Mark,
+    /// The frontier records and the other checkpoint, until a frame matches.
+    wanted: Vec<Mark>,
+}
+
+impl Replay {
+    /// `loaded` is the newest checkpoint and its state, and each mark of
+    /// `wanted` has to be in the log.
+    pub fn new(
+        header_digest: Digest,
+        loaded: Option<(Mark, Root, Identities)>,
+        mut wanted: Vec<Mark>,
+        max_bytes: u64,
+    ) -> Replay {
+        let start = Mark {
+            revision: Revision(0),
+            log_end: HEADER_END,
+            digest: header_digest,
+        };
+        let (base, root, identities) = loaded.unwrap_or_else(|| {
+            let mut root = Root::default();
+            root.max_bytes = Some(max_bytes);
+            (start, root, Identities::new())
+        });
+        wanted.retain(|mark| *mark != start);
+        Replay {
+            root,
+            identities,
+            base,
+            at: start,
+            wanted,
         }
     }
-    if !matched.iter().all(|&found| found) || !matches(newest, revision, offset, previous) {
-        return Err(corrupt_at(HEADER_END, "no frame matches the frontier"));
+
+    /// Takes the whole frame that follows the last one. The log that follows
+    /// the checkpoint is bounded.
+    pub fn frame(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let offset = self.at.log_end;
+        let log_end = offset + bytes.len() as u64;
+        if log_end.saturating_sub(self.base.log_end) > limits::MAX_LOG_SINCE_CHECKPOINT {
+            return Err(corrupt_at(offset, "more log than the limit"));
+        }
+        let revision = self.at.revision.0 + 1;
+        let digest = if revision > self.base.revision.0 {
+            apply_frame(
+                &mut self.root,
+                &mut self.identities,
+                bytes,
+                offset,
+                revision,
+                self.at.digest,
+            )?
+        } else {
+            // Its operations are in the checkpoint: decoding them into values
+            // again would only cost memory.
+            let (header, _, digest) =
+                open_frame(bytes).ok_or_else(|| corrupt_at(offset, "a frame does not verify"))?;
+            if header.revision.0 != revision || header.previous_digest != self.at.digest {
+                return Err(corrupt_at(offset, "a frame is out of place"));
+            }
+            if self.identities.get(&header.transaction) != Some(&header.revision) {
+                return Err(corrupt_at(offset, "the checkpoint lacks an identity"));
+            }
+            if revision == self.base.revision.0
+                && header.catalog_version != self.root.catalog().version()
+            {
+                return Err(corrupt_at(offset, "the catalog version does not match"));
+            }
+            digest
+        };
+        self.at = Mark {
+            revision: Revision(revision),
+            log_end,
+            digest,
+        };
+        if revision == self.base.revision.0
+            && (self.at != self.base || self.identities.len() as u64 != revision)
+        {
+            return Err(corrupt_at(
+                offset,
+                "the checkpoint does not match its frame",
+            ));
+        }
+        self.wanted.retain(|mark| *mark != self.at);
+        Ok(())
     }
-    Ok((root, identities))
+
+    /// The log holds the checkpoint and every mark.
+    pub fn finish(self) -> Result<(Root, Identities), Error> {
+        if self.at.revision < self.base.revision {
+            return Err(corrupt_at(self.at.log_end, "ends before the checkpoint"));
+        }
+        if !self.wanted.is_empty() {
+            return Err(corrupt_at(
+                HEADER_END,
+                "no frame matches a frontier record or checkpoint",
+            ));
+        }
+        Ok((self.root, self.identities))
+    }
 }
 
 #[cfg(test)]
@@ -189,7 +263,7 @@ mod tests {
 
     use boundsdb_catalog::{ColumnDef, Key, Table};
     use boundsdb_types::{ConstraintId, DataType, FieldId, TableId, Value};
-    use boundsdb_wal::RowBlock;
+    use boundsdb_wal::{Frame, RowBlock};
 
     use super::*;
 
@@ -246,7 +320,9 @@ mod tests {
             rows(5, &[3]),
             Op::Identities(vec![(id, Revision(1))]),
         ];
-        let (mut root, identities) = from_checkpoint(stored, Revision(4)).unwrap();
+        let stored = stored.into_iter().map(Ok);
+        let max = limits::MAX_STORE_BYTES;
+        let (mut root, identities) = from_checkpoint(stored, Revision(4), max).unwrap();
         assert_eq!(identities[&id], Revision(1));
         let catalog = root.catalog();
         assert_eq!((catalog.next_object_id(), catalog.version()), (9, 7));
@@ -268,6 +344,13 @@ mod tests {
             assert!(refused.is_err(), "{why}");
         }
 
+        let max_bytes = limits::MAX_STORE_BYTES;
+        for next_row_id in [0, u64::MAX / 2 + 1, u64::MAX] {
+            let stored = [counters.clone(), create(next_row_id)].map(Ok);
+            let refused = from_checkpoint(stored, Revision(1), max_bytes).err();
+            assert_eq!(refused.map(|e| e.code), Some(ErrorCode::Corrupt));
+        }
+
         let before = root.clone();
         let changes = [
             Change::RenameTable(TableId(1), "u".into()),
@@ -285,5 +368,42 @@ mod tests {
         assert_eq!((root.bytes(), root.row_count(TableId(1))), (0, 0));
         // The older root is untouched.
         assert_eq!((before.bytes(), before.row_count(TableId(1))), (held, 3));
+    }
+
+    #[test]
+    fn a_covered_frame_with_one_wrong_field_is_refused() {
+        let (id, header_digest) = (TransactionId([1; 16]), [5; 32]);
+        // The checkpoint agrees with everything about the frame but the field.
+        let feed = |revision, previous, transaction, catalog_version, held| {
+            let frame = Frame {
+                transaction,
+                revision: Revision(revision),
+                catalog_version,
+                ops: Vec::new(),
+            };
+            let (bytes, digest) = boundsdb_wal::encode(&frame, previous).unwrap();
+            let base = Mark {
+                revision: Revision(1),
+                log_end: HEADER_END + bytes.len() as u64,
+                digest,
+            };
+            let identities = Identities::from([(id, Revision(held))]);
+            let loaded = Some((base, Root::default(), identities));
+            let max = limits::MAX_STORE_BYTES;
+            let mut replay = Replay::new(header_digest, loaded, Vec::new(), max);
+            replay.frame(&bytes).map_err(|error| error.message)
+        };
+        assert_eq!(feed(1, header_digest, id, 0, 1), Ok(()));
+        let other = TransactionId([2; 16]);
+        for (found, why) in [
+            (feed(2, header_digest, id, 0, 2), "out of place"),
+            (feed(1, [6; 32], id, 0, 1), "out of place"),
+            (feed(1, header_digest, other, 0, 1), "lacks an identity"),
+            (feed(1, header_digest, id, 0, 2), "lacks an identity"),
+            (feed(1, header_digest, id, 1, 1), "catalog version"),
+        ] {
+            let message = found.expect_err(why);
+            assert!(message.contains(why), "{message}");
+        }
     }
 }
