@@ -5,7 +5,7 @@ use boundsdb_types::{
     DataType, Error, ErrorCode, ExprKind, FieldId, TableId, limit_exceeded, limits,
 };
 
-use crate::{Catalog, Table};
+use crate::{Catalog, Origin, Table};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
@@ -182,10 +182,12 @@ impl Catalog {
                 let top = keys.chain(checks).fold(table.id.0, u32::max);
                 self.next_object_id = self.next_object_id.max(top + 1);
                 self.tables.insert(table.id, Arc::new(table.clone()));
+                self.origins.insert(table.id, Origin::default());
             }
             Change::DropTable(id) => {
                 self.expect(*id)?;
                 self.tables.remove(id);
+                self.origins.remove(id);
             }
             Change::RenameTable(id, name) => {
                 name_fits(name)?;
@@ -207,6 +209,10 @@ impl Catalog {
             Change::DropColumn(id, field) => {
                 let at = self.expect_column(*id, *field)?;
                 let table = self.expect(*id)?;
+                // Refused as such, whatever uses it.
+                if table.columns.len() == 1 {
+                    return Err(invalid("the last column of a table cannot be dropped"));
+                }
                 let mut used = table.keys.iter().any(|key| key.fields.contains(field));
                 for check in &table.checks {
                     check
@@ -219,9 +225,6 @@ impl Catalog {
                     return Err(refuse(ErrorCode::DependentObject, message)
                         .with("table", &table.name)
                         .with("columns", name));
-                }
-                if table.columns.len() == 1 {
-                    return Err(invalid("the last column of a table cannot be dropped"));
                 }
                 table.columns.remove(at);
             }

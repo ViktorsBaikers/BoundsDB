@@ -1,9 +1,9 @@
 use std::borrow::Cow;
 
-use boundsdb_binder::{Plan, Reference, references};
-use boundsdb_catalog::Catalog;
-use boundsdb_syntax::Parsed;
+use boundsdb_binder::{Plan, Reference, bind, references};
+use boundsdb_catalog::{Catalog, Origin};
 use boundsdb_syntax::ast::Statement;
+use boundsdb_syntax::{Parsed, parse_statement};
 use boundsdb_types::{Error, ErrorCode, Span};
 
 /// What running a statement does.
@@ -55,8 +55,22 @@ pub struct Prepared {
     scope: Option<u64>,
     plan: Plan,
     /// What the plan resolved, which a rebound plan must resolve again.
-    #[allow(dead_code, reason = "rebinding is still refused")]
     references: Vec<Reference>,
+    /// Which `CREATE TABLE` made the referenced table.
+    origin: Option<Origin>,
+}
+
+/// The table that all references of one plan belong to.
+fn origin(references: &[Reference], catalog: &Catalog) -> Option<Origin> {
+    let first = references.first()?;
+    catalog.origin(first.table).cloned()
+}
+
+fn schema_changed(span: Span, why: &str) -> Error {
+    let message = format!("the schema changed since the statement was prepared: {why}");
+    let mut error = Error::new(ErrorCode::SchemaChanged, message);
+    error.span = Some(span);
+    error
 }
 
 impl Prepared {
@@ -68,6 +82,7 @@ impl Prepared {
         scope: Option<u64>,
         plan: Plan,
     ) -> Prepared {
+        let references = references(&plan, catalog);
         Prepared {
             open,
             text: text.to_owned(),
@@ -75,7 +90,8 @@ impl Prepared {
             parameters: parsed.parameters,
             catalog_version: catalog.version(),
             scope,
-            references: references(&plan, catalog),
+            origin: origin(&references, catalog),
+            references,
             plan,
         }
     }
@@ -86,7 +102,8 @@ impl Prepared {
     }
 
     /// The plan for `catalog`. `scope` names the transaction whose uncommitted
-    /// changes the catalog holds.
+    /// changes the catalog holds. After a schema change the text is bound again,
+    /// and every name must still mean what it meant.
     pub(crate) fn plan_for(
         &self,
         catalog: &Catalog,
@@ -97,18 +114,26 @@ impl Prepared {
             StatementKind::Begin | StatementKind::Commit | StatementKind::Rollback
         );
         // Uncommitted schemas reuse the version numbers of committed ones.
-        let changed = self.scope != scope || self.catalog_version != catalog.version();
-        if !transactional && changed {
-            let message = "running a statement after a schema change is not supported yet";
-            let mut error = Error::new(ErrorCode::Unsupported, message);
-            error.span = Some(Span {
-                start: 0,
-                end: self.text.len() as u64,
-                line: 1,
-                column: 1,
-            });
-            return Err(error);
+        let unchanged = self.scope == scope && self.catalog_version == catalog.version();
+        if transactional || unchanged {
+            return Ok(Cow::Borrowed(&self.plan));
         }
-        Ok(Cow::Borrowed(&self.plan))
+        let parsed = parse_statement(&self.text)?;
+        // IDs that a rolled back transaction staged are issued again.
+        if self.scope.is_some() && self.scope != scope {
+            let why = "it depends on the uncommitted changes of another transaction";
+            return Err(schema_changed(parsed.span, why));
+        }
+        let plan = bind(&parsed, catalog).map_err(|cause| {
+            let mut error = schema_changed(cause.span.unwrap_or(parsed.span), &cause.message);
+            error.details = cause.details;
+            error
+        })?;
+        let references = references(&plan, catalog);
+        if references != self.references || origin(&references, catalog) != self.origin {
+            let why = "a name no longer means the same table or column";
+            return Err(schema_changed(parsed.span, why));
+        }
+        Ok(Cow::Owned(plan))
     }
 }

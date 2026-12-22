@@ -102,17 +102,47 @@ impl Database {
     }
 }
 
+fn column(name: &str, data_type: DataType) -> Column {
+    Column {
+        name: name.into(),
+        data_type,
+    }
+}
+
 /// The rows of `SHOW TABLES`.
-pub(crate) fn show_tables(_root: &Root) -> Result<(Vec<Column>, Vec<Vec<Value>>), Error> {
-    let message = "SHOW TABLES is not supported";
-    Err(Error::new(ErrorCode::Unsupported, message))
+pub(crate) fn show_tables(root: &Root) -> Result<(Vec<Column>, Vec<Vec<Value>>), Error> {
+    let tables = root.catalog().tables();
+    let rows = tables.map(|table| vec![Value::Text(table.name.clone())]);
+    Ok((vec![column("name", DataType::Text)], rows.collect()))
 }
 
 /// The rows of `DESCRIBE`.
 pub(crate) fn describe(
-    _root: &Root,
-    _table: TableId,
+    root: &Root,
+    table: TableId,
 ) -> Result<(Vec<Column>, Vec<Vec<Value>>), Error> {
-    let message = "DESCRIBE is not supported";
-    Err(Error::new(ErrorCode::Unsupported, message))
+    let found = root.catalog().table(table);
+    let found = found.ok_or_else(|| Error::new(ErrorCode::UnknownTable, "the table is gone"))?;
+    let columns = vec![
+        column("name", DataType::Text),
+        column("type", DataType::Text),
+        column("nullable", DataType::Boolean),
+        column("key", DataType::Text),
+    ];
+    let rows = found.columns.iter().map(|column| {
+        let keys = found.keys.iter().filter(|k| k.fields.contains(&column.id));
+        // A primary key is named before a unique one.
+        let key = match keys.map(|key| key.primary).max() {
+            Some(true) => Value::Text("primary".into()),
+            Some(false) => Value::Text("unique".into()),
+            None => Value::Null,
+        };
+        vec![
+            Value::Text(column.name.clone()),
+            Value::Text(column.data_type.to_string()),
+            Value::Boolean(column.nullable),
+            key,
+        ]
+    });
+    Ok((columns, rows.collect()))
 }
