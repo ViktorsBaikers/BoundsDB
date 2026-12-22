@@ -1,10 +1,9 @@
 use boundsdb_catalog::{Catalog, Table};
 use boundsdb_syntax::parse_rule;
-use boundsdb_types::{DataType, Error, ErrorCode, Expr, Span};
+use boundsdb_types::{DataType, Error, ErrorCode, Expr};
 
 use crate::expr::Binder;
 use crate::plan::QueryPlan;
-use crate::unsupported;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComparisonPlan {
@@ -29,17 +28,16 @@ fn term(table: &Table, text: &str, literals: &mut usize) -> Result<Expr, Error> 
 
 /// The row filter shared by both sides.
 fn shared_filter(table: &Table, text: &str, literals: &mut usize) -> Result<Expr, Error> {
-    // Bound before the refusal, so that its literals are counted.
     let source = parse_rule(text)?;
     let mut binder = Binder::new(Some(table), Some(&table.name), literals);
-    binder.expression(&source, Some(DataType::Boolean))?;
-    let span = Span {
-        start: 0,
-        end: text.len() as u64,
-        line: 1,
-        column: 1,
-    };
-    Err(unsupported("a comparison filter", span))
+    let expr = binder.expression(&source, Some(DataType::Boolean))?;
+    if expr.data_type != DataType::Boolean {
+        let message = format!("a comparison filter is {}, not BOOLEAN", expr.data_type);
+        let mut error = Error::new(ErrorCode::TypeMismatch, message);
+        error.span = Some(source.span);
+        return Err(error);
+    }
+    Ok(expr)
 }
 
 /// Binds `SUM(baseline)` and `SUM(candidate)` over the rows of one table. An

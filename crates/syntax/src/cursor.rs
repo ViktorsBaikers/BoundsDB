@@ -215,13 +215,18 @@ impl<'a> Cursor<'a> {
         if !self.at_name() {
             return Err(self.syntax("expected a name"));
         }
+        // Checked before the copy.
+        let length = match self.kind() {
+            TokenKind::Quoted(text) => text.len(),
+            _ => self.raw().len(),
+        };
+        if length > limits::MAX_IDENTIFIER_BYTES {
+            return Err(self.limit("MAX_IDENTIFIER_BYTES", limits::MAX_IDENTIFIER_BYTES));
+        }
         let text = match self.kind() {
             TokenKind::Quoted(text) => text.clone(),
             _ => self.raw().to_ascii_lowercase(),
         };
-        if text.len() > limits::MAX_IDENTIFIER_BYTES {
-            return Err(self.limit("MAX_IDENTIFIER_BYTES", limits::MAX_IDENTIFIER_BYTES));
-        }
         let span = self.span();
         self.advance();
         Ok(Name { text, span })
@@ -276,5 +281,22 @@ impl<'a> Cursor<'a> {
             return Err(self.limit("MAX_EXPR_NODES", limits::MAX_EXPR_NODES));
         }
         Ok(expr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parameters_stop_at_their_limit() {
+        let text = "?".repeat(limits::MAX_PARAMETERS + 1);
+        let mut c = Cursor::new(&text).unwrap();
+        for number in 0..limits::MAX_PARAMETERS {
+            assert_eq!(usize::from(c.parameter().unwrap()), number);
+        }
+        let error = c.parameter().unwrap_err();
+        assert_eq!(error.detail("limit"), Some("MAX_PARAMETERS"));
+        assert_eq!(error.span.unwrap().start, limits::MAX_PARAMETERS as u64);
     }
 }

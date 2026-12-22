@@ -47,10 +47,17 @@ impl Lexed {
     }
 
     fn error(&self, start: usize, end: usize, why: &str) -> Error {
-        let mut error = Error::new(ErrorCode::SyntaxError, why);
+        self.spanned(Error::new(ErrorCode::SyntaxError, why), start, end)
+    }
+
+    fn spanned(&self, mut error: Error, start: usize, end: usize) -> Error {
         error.span = Some(self.span(start, end));
         error
     }
+}
+
+fn line_feeds(bytes: &[u8]) -> Vec<usize> {
+    (0..bytes.len()).filter(|&i| bytes[i] == b'\n').collect()
 }
 
 fn is_word(byte: u8) -> bool {
@@ -84,18 +91,21 @@ fn hex(text: &str) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn lex(text: &str) -> Result<Lexed, Error> {
-    if text.len() > limits::MAX_STATEMENT_BYTES {
-        return Err(limit_exceeded(
-            "MAX_STATEMENT_BYTES",
-            limits::MAX_STATEMENT_BYTES,
-        ));
-    }
     let bytes = text.as_bytes();
     let mut lexed = Lexed {
         tokens: Vec::new(),
         comment: None,
-        lines: (0..bytes.len()).filter(|&i| bytes[i] == b'\n').collect(),
+        lines: Vec::new(),
     };
+    if text.len() > limits::MAX_STATEMENT_BYTES {
+        // The character at the limit. Nothing past it is read, however long the text.
+        let start = text.floor_char_boundary(limits::MAX_STATEMENT_BYTES);
+        let end = start + text[start..].chars().next().map_or(0, char::len_utf8);
+        lexed.lines = line_feeds(&bytes[..start]);
+        let error = limit_exceeded("MAX_STATEMENT_BYTES", limits::MAX_STATEMENT_BYTES);
+        return Err(lexed.spanned(error, start, end));
+    }
+    lexed.lines = line_feeds(bytes);
     let run = |from: usize, keep: fn(u8) -> bool| {
         from + bytes[from..].iter().take_while(|&&b| keep(b)).count()
     };
@@ -170,15 +180,53 @@ pub(crate) fn lex(text: &str) -> Result<Lexed, Error> {
             return Err(lexed.error(start, at + width, "an unexpected character"));
         };
         if lexed.tokens.len() == limits::MAX_TOKENS {
-            return Err(limit_exceeded("MAX_TOKENS", limits::MAX_TOKENS));
+            let error = limit_exceeded("MAX_TOKENS", limits::MAX_TOKENS);
+            return Err(lexed.spanned(error, start, end));
         }
         lexed.tokens.push(Token { kind, start, end });
         at = end;
     }
+    // The end marker must not double a buffer that holds `MAX_TOKENS`.
+    lexed.tokens.reserve_exact(1);
     lexed.tokens.push(Token {
         kind: TokenKind::End,
         start: bytes.len(),
         end: bytes.len(),
     });
     Ok(lexed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_limit_spans_the_first_text_past_it() {
+        const BYTES: usize = limits::MAX_STATEMENT_BYTES;
+        const TOKENS: usize = limits::MAX_TOKENS;
+        let refused = |text: String| {
+            let error = lex(&text).err().unwrap();
+            let span = error.span.unwrap();
+            (span.start, span.end, span.line, span.column)
+        };
+        // A two-byte character lies across the limit.
+        let across = format!("\n{}\n", "é".repeat(BYTES / 2));
+        let expected = (BYTES - 1, BYTES + 1, 2, BYTES - 1);
+        assert_eq!(refused(across), spanned(expected));
+        let at = format!("{}€\n", "a".repeat(BYTES));
+        assert_eq!(refused(at), spanned((BYTES, BYTES + 3, 1, BYTES + 1)));
+        let tokens = format!("\n{}'é€' x", "(".repeat(TOKENS));
+        let expected = (TOKENS + 1, TOKENS + 8, 2, TOKENS + 1);
+        assert_eq!(refused(tokens), spanned(expected));
+    }
+
+    fn spanned((a, b, c, d): (usize, usize, usize, usize)) -> (u64, u64, u64, u64) {
+        (a as u64, b as u64, c as u64, d as u64)
+    }
+
+    #[test]
+    fn the_end_marker_does_not_double_a_full_buffer() {
+        let lexed = lex(&"(".repeat(limits::MAX_TOKENS)).unwrap();
+        assert!(lexed.tokens.capacity() <= limits::MAX_TOKENS + 1);
+    }
 }
