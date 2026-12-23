@@ -611,6 +611,17 @@ fn frontier_cases() -> Vec<(&'static str, Sim, Expect)> {
     }
     cases.push(("two frames beyond", sim, Refused("frontier")));
 
+    // At revision 0 the newest record is `frontier-1`.
+    let sim = committed(0);
+    damage(&sim, "frontier-1");
+    cases.push(("newest damaged at revision 0", sim, Refused("frontier")));
+
+    let sim = committed(0);
+    let log = committed(1).read(Path::new(LOG)).unwrap();
+    sim.put(Path::new(LOG), &log);
+    damage(&sim, "frontier-1");
+    cases.push(("newest damaged at revision 0, one frame", sim, Opens(1)));
+
     // Commit 3 fails at the sync of the log, so the next open replays it.
     let replayed = |more: &[u8]| {
         let sim = committed(2);

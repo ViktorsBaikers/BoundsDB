@@ -9,7 +9,7 @@ mod trace;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use graph::{Graph, Json};
@@ -395,10 +395,17 @@ fn sources(
     }
     let library = standard_library();
     for line in lines {
-        let (digest, path) = line.split_once(' ').ok_or("a source line is cut off")?;
-        let path = fs::canonicalize(path).unwrap_or_else(|_| path.into());
-        // The toolchain's own sources are not ours to scan.
-        let standard = library.as_ref().is_some_and(|l| path.starts_with(l));
+        let (digest, name) = line.split_once(' ').ok_or("a source line is cut off")?;
+        let path = fs::canonicalize(name).unwrap_or_else(|_| name.into());
+        // The toolchain's own sources are not ours to scan. It compiles the program, so a
+        // name inside its library counts wherever its links lead; `..` could leave it.
+        let standard = library.iter().flatten().any(|library| {
+            path.starts_with(library)
+                || Path::new(name).strip_prefix(library).is_ok_and(|rest| {
+                    rest.components()
+                        .all(|part| matches!(part, Component::Normal(_)))
+                })
+        });
         let shown = graph.relative(&path);
         match sha256(&path) {
             Err(error) => {
@@ -423,14 +430,17 @@ fn sources(
     Ok(())
 }
 
-fn standard_library() -> Option<PathBuf> {
+/// The toolchain's library sources, as `rustc` names them and with links resolved.
+fn standard_library() -> Option<[PathBuf; 2]> {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let out = Command::new(rustc)
         .args(["--print", "sysroot"])
         .output()
         .ok()?;
     let sysroot = String::from_utf8(out.stdout).ok()?;
-    fs::canonicalize(Path::new(sysroot.trim_end()).join("lib/rustlib/src")).ok()
+    let named = Path::new(sysroot.trim_end()).join("lib/rustlib/src");
+    let resolved = fs::canonicalize(&named).ok()?;
+    Some([named, resolved])
 }
 
 /// A cargo configuration can change what a build compiles and runs.

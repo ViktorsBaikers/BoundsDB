@@ -1,9 +1,9 @@
 use boundsdb_catalog::{Catalog, Table};
 use boundsdb_syntax::parse_rule;
-use boundsdb_types::{DataType, Error, ErrorCode, Expr};
+use boundsdb_types::{DataType, Error, ErrorCode, Expr, Span};
 
 use crate::expr::Binder;
-use crate::plan::QueryPlan;
+use crate::plan::{QueryPlan, Spans};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComparisonPlan {
@@ -13,7 +13,7 @@ pub struct ComparisonPlan {
     pub data_type: DataType,
 }
 
-fn term(table: &Table, text: &str, literals: &mut usize) -> Result<Expr, Error> {
+fn term(table: &Table, text: &str, literals: &mut usize) -> Result<(Expr, Span), Error> {
     let source = parse_rule(text)?;
     let mut binder = Binder::new(Some(table), Some(&table.name), literals);
     let expr = binder.expression(&source, Some(DataType::BigInt))?;
@@ -23,11 +23,11 @@ fn term(table: &Table, text: &str, literals: &mut usize) -> Result<Expr, Error> 
         error.span = Some(source.span);
         return Err(error);
     }
-    Ok(expr)
+    Ok((expr, source.span))
 }
 
 /// The row filter shared by both sides.
-fn shared_filter(table: &Table, text: &str, literals: &mut usize) -> Result<Expr, Error> {
+fn shared_filter(table: &Table, text: &str, literals: &mut usize) -> Result<(Expr, Span), Error> {
     let source = parse_rule(text)?;
     let mut binder = Binder::new(Some(table), Some(&table.name), literals);
     let expr = binder.expression(&source, Some(DataType::Boolean))?;
@@ -37,7 +37,7 @@ fn shared_filter(table: &Table, text: &str, literals: &mut usize) -> Result<Expr
         error.span = Some(source.span);
         return Err(error);
     }
-    Ok(expr)
+    Ok((expr, source.span))
 }
 
 /// Binds `SUM(baseline)` and `SUM(candidate)` over the rows of one table. An
@@ -54,8 +54,10 @@ pub fn bind_comparison(
         Error::new(ErrorCode::UnknownTable, message).with("table", table)
     })?;
     let mut literals = 0;
+    let mut spans = Spans::default();
     let mut side = |input: &str, text| {
-        let expr = term(table, text, &mut literals).map_err(|e| e.with("input", input))?;
+        let (expr, span) = term(table, text, &mut literals).map_err(|e| e.with("input", input))?;
+        spans.aggregates.push(span);
         Ok::<_, Error>((input.to_owned(), expr))
     };
     let terms = vec![side("baseline", baseline)?, side("candidate", candidate)?];
@@ -64,6 +66,10 @@ pub fn bind_comparison(
             shared_filter(table, text, &mut literals).map_err(|e| e.with("input", "filter"))
         })
         .transpose()?;
+    let filter = filter.map(|(expr, span)| {
+        spans.filter = Some(span);
+        expr
+    });
     let (a, b) = (terms[0].1.data_type, terms[1].1.data_type);
     let data_type = if a.is_integer() && b.is_integer() {
         DataType::HugeInt
@@ -74,8 +80,7 @@ pub fn bind_comparison(
             scale,
         }
     };
-    Ok(ComparisonPlan {
-        query: QueryPlan::totals(table.id, filter, terms)?,
-        data_type,
-    })
+    let mut query = QueryPlan::totals(table.id, filter, terms)?;
+    query.spans = spans;
+    Ok(ComparisonPlan { query, data_type })
 }

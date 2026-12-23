@@ -32,7 +32,6 @@ fn unsupported(what: &str, span: Span) -> Error {
 
 /// Resolves a statement against the catalog that it will run on.
 pub fn bind(parsed: &Parsed, catalog: &Catalog) -> Result<Plan, Error> {
-    let span = parsed.span;
     Ok(match &parsed.statement {
         Statement::CreateTable(create) => Plan::Change(ddl::create_table(create, catalog)?),
         Statement::DropTable { table } => Plan::Change(ddl::drop_table(table, catalog)?),
@@ -45,7 +44,7 @@ pub fn bind(parsed: &Parsed, catalog: &Catalog) -> Result<Plan, Error> {
         Statement::DropColumn { table, column } => {
             Plan::Change(ddl::drop_column(table, column, catalog)?)
         }
-        Statement::ShowTables => ddl::show_tables(span)?,
+        Statement::ShowTables => Plan::ShowTables,
         Statement::Describe { table } => ddl::describe(table, catalog)?,
         Statement::Explain(query) => Plan::Explain(Box::new(select::bind_select(query, catalog)?)),
         Statement::Select(query) => Plan::Query(Box::new(select::bind_select(query, catalog)?)),

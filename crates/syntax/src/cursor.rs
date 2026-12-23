@@ -3,6 +3,58 @@ use boundsdb_types::{Error, ErrorCode, Span, limit_exceeded, limits};
 use crate::ast::{Expr, ExprKind, Name};
 use crate::lexer::{Lexed, Token, TokenKind, lex};
 
+/// Words that the SQL standard or PostgreSQL goes on with and this dialect does
+/// not know. A word of this grammar is not among them, so that mistyped text
+/// stays a syntax error.
+const LATER: [&str; 46] = [
+    "any",
+    "array",
+    "at",
+    "cascade",
+    "chain",
+    "collate",
+    "deferrable",
+    "except",
+    "fetch",
+    "filter",
+    "for",
+    "ilike",
+    "include",
+    "inherits",
+    "initially",
+    "intersect",
+    "isnull",
+    "isolation",
+    "match",
+    "no",
+    "notnull",
+    "on",
+    "only",
+    "over",
+    "overlaps",
+    "overriding",
+    "partition",
+    "prepared",
+    "qualify",
+    "read",
+    "restrict",
+    "returning",
+    "row",
+    "rows",
+    "sets",
+    "share",
+    "similar",
+    "tablesample",
+    "tablespace",
+    "union",
+    "using",
+    "window",
+    "with",
+    "within",
+    "without",
+    "work",
+];
+
 /// Words that are never an identifier unless quoted.
 const RESERVED: [&str; 67] = [
     "all",
@@ -129,14 +181,111 @@ impl<'a> Cursor<'a> {
             && self.text[token.start..token.end].eq_ignore_ascii_case(wanted)
     }
 
+    /// The token `ahead` places after the current one, or the end.
+    fn index(&self, ahead: usize) -> usize {
+        (self.at + ahead).min(self.lexed.tokens.len() - 1)
+    }
+
     /// Whether the current token is this keyword or symbol.
     pub fn is(&self, wanted: &str) -> bool {
         self.matches(self.at, wanted)
     }
 
+    /// Whether the token `ahead` places on is this keyword or symbol.
+    pub fn ahead_is(&self, ahead: usize, wanted: &str) -> bool {
+        self.matches(self.index(ahead), wanted)
+    }
+
     /// Whether the token after the current one is this keyword or symbol.
     pub fn next_is(&self, wanted: &str) -> bool {
-        self.matches((self.at + 1).min(self.lexed.tokens.len() - 1), wanted)
+        self.ahead_is(1, wanted)
+    }
+
+    /// Whether these keywords and symbols stand here, one after another.
+    pub fn follows(&self, wanted: &[&str]) -> bool {
+        let mut wanted = wanted.iter().enumerate();
+        wanted.all(|(ahead, word)| self.ahead_is(ahead, word))
+    }
+
+    pub fn kind_at(&self, ahead: usize) -> &TokenKind {
+        &self.lexed.tokens[self.index(ahead)].kind
+    }
+
+    /// Whether a query in parentheses starts here. A column may be named
+    /// `with`, so only a name after it makes it a query.
+    pub fn at_query(&self) -> bool {
+        self.is("(")
+            && (self.next_is("select")
+                || self.next_is("values") && self.ahead_is(2, "(")
+                || self.next_is("with") && self.name_at(2))
+    }
+
+    pub fn at_later_word(&self) -> bool {
+        LATER.iter().any(|word| self.is(word))
+    }
+
+    /// Whether the token `ahead` places on is a name, a string or a number.
+    pub fn value_at(&self, ahead: usize) -> bool {
+        self.name_at(ahead)
+            || matches!(
+                self.kind_at(ahead),
+                TokenKind::Text(_) | TokenKind::Integer | TokenKind::Decimal
+            )
+    }
+
+    /// Whether no space parts the current token from the next.
+    pub fn touches_next(&self) -> bool {
+        self.token().end == self.lexed.tokens[self.index(1)].start
+    }
+
+    /// Whether the tokens at `index` and after it write an operator of
+    /// PostgreSQL that this dialect reads in two parts.
+    fn joined(&self, index: usize) -> bool {
+        let pair = self.lexed.tokens.get(index..index + 2);
+        pair.is_some_and(|p| {
+            p[0].end == p[1].start && matches!(&self.text[p[0].start..p[1].end], "<<" | ">>" | "->")
+        })
+    }
+
+    pub fn at_reserved(&self) -> bool {
+        RESERVED.iter().any(|word| self.is(word))
+    }
+
+    /// Whether a keyword stands twice, as `DROP DROP TABLE`; no reader of SQL
+    /// goes on from the second one to what follows it.
+    pub fn doubled(&self) -> bool {
+        let before = self.at.checked_sub(1).map(|at| &self.lexed.tokens[at]);
+        before.is_some_and(|b| self.raw().eq_ignore_ascii_case(&self.text[b.start..b.end]))
+            && ["column", "select", "table", "tables"]
+                .iter()
+                .any(|word| self.next_is(word))
+    }
+
+    /// Whether every parenthesis of the text has its partner.
+    pub fn balanced(&self) -> bool {
+        let count = |wanted: &str| {
+            let tokens = 0..self.lexed.tokens.len();
+            tokens.filter(|&at| self.matches(at, wanted)).count()
+        };
+        count("(") == count(")")
+    }
+
+    /// Whether the standard or PostgreSQL knows what stands here and this
+    /// dialect does not, so that a refusal here is no mistake of the text.
+    fn at_later(&self) -> bool {
+        match self.kind() {
+            TokenKind::Word => self.at_later_word(),
+            TokenKind::Symbol => {
+                self.joined(self.at) || self.at.checked_sub(1).is_some_and(|at| self.joined(at))
+            }
+            // A string on a later line continues the string before it.
+            TokenKind::Text(_) => self.at.checked_sub(1).is_some_and(|at| {
+                let before = &self.lexed.tokens[at];
+                matches!(before.kind, TokenKind::Text(_))
+                    && self.text[before.end..self.start()].contains('\n')
+            }),
+            _ => false,
+        }
     }
 
     pub fn eat(&mut self, wanted: &str) -> bool {
@@ -181,11 +330,16 @@ impl<'a> Cursor<'a> {
         error
     }
 
+    /// Refuses the current token, which the parser cannot take: as unsupported
+    /// when another reader of SQL could, and else as a mistake of the text.
     pub fn syntax(&self, why: &str) -> Error {
         let found = match self.at_end() {
             true => "the end of the text".to_string(),
             false => format!("`{}`", self.raw().chars().take(40).collect::<String>()),
         };
+        if self.at_later() {
+            return self.unsupported(&found);
+        }
         self.here(ErrorCode::SyntaxError, format!("{why} at {found}"))
     }
 
@@ -201,11 +355,17 @@ impl<'a> Cursor<'a> {
 
     /// Whether the current token can be an identifier.
     pub fn at_name(&self) -> bool {
-        match self.kind() {
+        self.name_at(0)
+    }
+
+    /// Whether the token `ahead` places on can be an identifier.
+    pub fn name_at(&self, ahead: usize) -> bool {
+        let token = &self.lexed.tokens[self.index(ahead)];
+        match token.kind {
             TokenKind::Quoted(_) => true,
             TokenKind::Word => {
-                !RESERVED.iter().any(|word| self.is(word))
-                    && !self.raw().starts_with(|c: char| c.is_ascii_digit())
+                !RESERVED.iter().any(|word| self.ahead_is(ahead, word))
+                    && !self.text[token.start..].starts_with(|c: char| c.is_ascii_digit())
             }
             _ => false,
         }
@@ -233,7 +393,6 @@ impl<'a> Cursor<'a> {
     }
 
     /// Numbers the current `?`.
-    #[allow(dead_code, reason = "the parameter form is still refused")]
     pub fn parameter(&mut self) -> Result<u16, Error> {
         if self.parameters == limits::MAX_PARAMETERS {
             return Err(self.limit("MAX_PARAMETERS", limits::MAX_PARAMETERS));

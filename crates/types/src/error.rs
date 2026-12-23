@@ -31,7 +31,7 @@ macro_rules! codes {
 const REOPEN: &str = "Drop this handle, reopen the database, look up the transaction identity, then retry under the same identity.";
 
 codes! {
-    SyntaxError = "SYNTAX_ERROR", 2, "Correct the statement at the named position and run it again.";
+    SyntaxError = "SYNTAX_ERROR", 2, "Correct the statement at the named position; if nothing is mistyped there, this form is not supported, and `boundsdb help sql` lists those that are.";
     Unsupported = "UNSUPPORTED", 2, "Rewrite it within the supported subset.";
     LimitExceeded = "LIMIT_EXCEEDED", 2, "Split or shorten the input.";
     InvalidArgument = "INVALID_ARGUMENT", 2, "Correct the named argument and run it again.";
@@ -217,6 +217,12 @@ mod tests {
                  retry it, and use a new identity for different rows",
             ),
         ];
+        let listed = "`boundsdb help sql` lists those that are";
+        assert!(
+            Error::new(ErrorCode::SyntaxError, "")
+                .action()
+                .contains(listed)
+        );
         for (code, keyword) in required {
             let error = Error::new(code, "");
             assert!(error.action().contains(keyword), "{keyword}");

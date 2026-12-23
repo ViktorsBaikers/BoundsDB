@@ -19,28 +19,78 @@ pub use splitter::{Piece, Splitter};
 
 use ast::Statement;
 use cursor::Cursor;
+use lexer::TokenKind;
 
 /// Statements that other positions own; they are refused, never misread.
-const UNSUPPORTED: [&str; 18] = [
+const UNSUPPORTED: [&str; 43] = [
+    "abort",
     "analyze",
     "attach",
+    "call",
+    "checkpoint",
+    "close",
+    "cluster",
+    "comment",
     "copy",
+    "deallocate",
+    "declare",
     "delete",
+    "detach",
+    "discard",
+    "do",
+    "execute",
+    "fetch",
     "grant",
+    "import",
+    "listen",
+    "load",
+    "lock",
     "merge",
+    "move",
+    "notify",
     "pragma",
+    "prepare",
+    "reassign",
+    "refresh",
+    "reindex",
     "release",
     "replace",
+    "reset",
     "revoke",
     "savepoint",
+    "security",
     "set",
+    "start",
     "truncate",
+    "unlisten",
     "update",
     "upsert",
-    "vacuum",
-    "values",
-    "with",
+    "use",
 ];
+
+/// Whether a statement of another position stands here that opens with `VALUES`,
+/// `WITH`, `VACUUM` or with a word of this grammar, which what follows tells from
+/// mistyped text.
+fn later_statement(c: &Cursor<'_>) -> bool {
+    let ends = |at| matches!(c.kind_at(at), TokenKind::End) || c.ahead_is(at, ";");
+    ["vacuum", "values", "with"].iter().any(|word| c.is(word))
+        || c.is("end") && (ends(1) || ["and", "transaction", "work"].iter().any(|w| c.next_is(w)))
+        || c.is("desc") && c.name_at(1) && ends(2)
+        || c.is("table")
+            && c.name_at(1)
+            && (ends(2)
+                || [
+                    "except",
+                    "fetch",
+                    "intersect",
+                    "limit",
+                    "offset",
+                    "order",
+                    "union",
+                ]
+                .iter()
+                .any(|w| c.ahead_is(2, w)))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Parsed {
@@ -78,7 +128,7 @@ pub fn parse_statement(text: &str) -> Result<Parsed, Error> {
         dml::commit(c)?
     } else if c.is("rollback") {
         dml::rollback(c)?
-    } else if c.is("(") || UNSUPPORTED.iter().any(|word| c.is(word)) {
+    } else if c.is("(") || UNSUPPORTED.iter().any(|word| c.is(word)) || later_statement(c) {
         return Err(c.unsupported("this statement"));
     } else if c.at_end() {
         return Err(c.syntax("the statement is empty"));
@@ -86,6 +136,10 @@ pub fn parse_statement(text: &str) -> Result<Parsed, Error> {
         return Err(c.syntax("this does not start a statement"));
     };
     let span = c.span_from(start);
+    // A historical read may follow a table, a later clause or `BEGIN`.
+    if c.follows(&["as", "of", "snapshot"]) {
+        return Err(c.unsupported("AS OF SNAPSHOT"));
+    }
     c.eat(";");
     if !c.at_end() {
         return Err(c.syntax("unexpected text after the statement"));

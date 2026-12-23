@@ -201,6 +201,68 @@ fn ddl_in_comment_nested_text_and_second_statement_is_rejected() {
     }
 }
 
+/// Only the text of a row tells that these would round.
+#[test]
+fn a_refusal_at_run_time_names_its_input_and_span() {
+    let temp = Temp::new("run");
+    let database = load(&temp.0.join("db"));
+    let mut session = database.session();
+    session.execute("CREATE TABLE raw (s TEXT)", &[]).unwrap();
+    let insert = "INSERT INTO raw VALUES ('1.234')";
+    session.execute(insert, &[]).unwrap();
+    drop(session);
+    for (input, text) in INPUTS.into_iter().zip([
+        "CAST(s AS DECIMAL(10,2))",
+        "\n  CAST(s AS DECIMAL(10,2))",
+        " CAST(s AS DECIMAL(10,2)) > 0",
+    ]) {
+        let side = |name| if input == name { text } else { "1" };
+        let filter = (input == "filter").then_some(text);
+        let error = compare(
+            &database,
+            "raw",
+            side("baseline"),
+            side("candidate"),
+            filter,
+        )
+        .expect_err(text);
+        assert_eq!(
+            (error.code, error.detail("input")),
+            (ErrorCode::Unsupported, Some(input)),
+            "{text:?}: {error}"
+        );
+        let bad = text.trim_start();
+        check_span(text, &error, text.len() - bad.len(), bad);
+    }
+}
+
+#[test]
+fn an_overflow_of_a_comparison_names_the_value() {
+    let temp = Temp::new("overflow");
+    let database = load(&temp.0.join("db"));
+    let mut session = database.session();
+    session
+        .execute("CREATE TABLE huge (h HUGEINT)", &[])
+        .unwrap();
+    let mut rows = std::iter::once(vec![Value::HugeInt(i128::MAX)]);
+    session.load("huge", &["h"], &mut rows).unwrap();
+    drop(session);
+    for (candidate, input, message) in [
+        ("0 - h", None, "the difference does not fit HUGEINT"),
+        ("1.5", Some("baseline"), "the value does not fit DECIMAL"),
+    ] {
+        let error = compare(&database, "huge", "h", candidate, None).expect_err(candidate);
+        assert_eq!(
+            (error.code, error.detail("input")),
+            (ErrorCode::ArithmeticOverflow, input),
+            "{candidate}: {error}"
+        );
+        assert!(error.message.starts_with(message), "{error}");
+    }
+    let error = compare(&database, "huge", "1.5", "h", None).expect_err("h");
+    assert_eq!(error.detail("input"), Some("candidate"), "{error}");
+}
+
 #[test]
 fn literal_with_ddl_words_is_data() {
     let temp = Temp::new("data");

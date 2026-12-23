@@ -54,8 +54,8 @@ pub struct QueryPlan {
     pub spans: Spans,
 }
 
-/// Where each expression of the statement stands, for the errors of a run. A
-/// comparison has no statement, so all are absent.
+/// Where each expression of the statement stands, for the errors of a run. In a
+/// comparison each stands in the text of its own input.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Spans {
     pub filter: Option<Span>,

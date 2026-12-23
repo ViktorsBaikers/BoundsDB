@@ -37,7 +37,27 @@ pub(crate) fn data_type(c: &mut Cursor<'_>) -> Result<DataType, Error> {
         if c.is("with") || c.is("without") {
             return Err(c.unsupported("a time zone clause"));
         }
+        if found == DataType::Timestamp && c.is("(") {
+            return Err(c.unsupported("a TIMESTAMP precision"));
+        }
         return Ok(found);
+    }
+    // Text that gives a column no type goes on with one of these.
+    let clauses = [
+        "null",
+        "unique",
+        "check",
+        "default",
+        "references",
+        "constraint",
+        "collate",
+    ];
+    let clause = clauses.iter().any(|word| c.is(word))
+        || c.is("not") && c.next_is("null")
+        || c.is("primary") && c.next_is("key")
+        || c.is("as") && c.next_is("(");
+    if c.at_reserved() && !clause {
+        return Err(c.syntax("expected a type"));
     }
     if !c.is("decimal") {
         return Err(c.unsupported("this type"));
@@ -99,7 +119,28 @@ fn add_check(c: &mut Cursor<'_>, table: &mut CreateTable) -> Result<(), Error> {
     c.expect(")")
 }
 
+/// `UNIQUE NULLS [NOT] DISTINCT` of PostgreSQL.
+fn refuse_nulls(c: &Cursor<'_>) -> Result<(), Error> {
+    if c.is("nulls") && (c.next_is("not") || c.next_is("distinct")) {
+        return Err(c.unsupported("a NULLS clause"));
+    }
+    Ok(())
+}
+
+/// `NOT DEFERRABLE`, `NOT ENFORCED` and `NOT VALID` after a constraint.
+fn refuse_mode(c: &mut Cursor<'_>) -> Result<(), Error> {
+    let modes = ["deferrable", "enforced", "valid"];
+    if c.is("not") && modes.iter().any(|word| c.next_is(word)) {
+        c.advance();
+        return Err(c.unsupported("this constraint mode"));
+    }
+    Ok(())
+}
+
 fn element(c: &mut Cursor<'_>, table: &mut CreateTable) -> Result<(), Error> {
+    if c.is("like") && c.name_at(1) {
+        return Err(c.unsupported("LIKE"));
+    }
     if c.is("constraint") {
         return Err(c.unsupported("a constraint name"));
     }
@@ -109,9 +150,14 @@ fn element(c: &mut Cursor<'_>, table: &mut CreateTable) -> Result<(), Error> {
     if c.is("check") {
         return add_check(c, table);
     }
+    // A column of these names has a type after it, never a list.
+    if (c.is("index") || c.is("key")) && c.next_is("(") {
+        return Err(c.unsupported("a secondary index"));
+    }
     if c.is("unique") || (c.is("primary") && c.next_is("key")) {
         let primary = c.eat("primary");
         c.advance();
+        refuse_nulls(c)?;
         let columns = key_columns(c)?;
         return add_key(c, table, primary, columns);
     }
@@ -122,6 +168,7 @@ fn element(c: &mut Cursor<'_>, table: &mut CreateTable) -> Result<(), Error> {
     let data_type = data_type(c)?;
     let mut nullability = None;
     loop {
+        refuse_mode(c)?;
         if c.is("not") || c.is("null") {
             if nullability.is_some() {
                 return Err(c.syntax("nullability is stated twice"));
@@ -133,6 +180,7 @@ fn element(c: &mut Cursor<'_>, table: &mut CreateTable) -> Result<(), Error> {
             c.expect("key")?;
             add_key(c, table, true, vec![column.clone()])?;
         } else if c.eat("unique") {
+            refuse_nulls(c)?;
             add_key(c, table, false, vec![column.clone()])?;
         } else if c.is("check") {
             add_check(c, table)?;
@@ -162,6 +210,9 @@ fn element(c: &mut Cursor<'_>, table: &mut CreateTable) -> Result<(), Error> {
 pub(crate) fn create_table(c: &mut Cursor<'_>) -> Result<CreateTable, Error> {
     c.expect("create")?;
     if !c.eat("table") {
+        if c.doubled() {
+            return Err(c.syntax("expected TABLE"));
+        }
         return Err(c.unsupported("this CREATE form"));
     }
     if c.is("if") && c.next_is("not") {
@@ -173,9 +224,14 @@ pub(crate) fn create_table(c: &mut Cursor<'_>) -> Result<CreateTable, Error> {
         keys: Vec::new(),
         checks: Vec::new(),
     };
+    let queries = ["select", "values", "with", "table", "("];
+    if c.is("as") && queries.iter().any(|word| c.next_is(word)) {
+        return Err(c.unsupported("CREATE TABLE AS"));
+    }
     c.expect("(")?;
     loop {
         element(c, &mut table)?;
+        refuse_mode(c)?;
         if !c.eat(",") {
             c.expect(")")?;
             return Ok(table);

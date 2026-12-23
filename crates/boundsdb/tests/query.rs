@@ -310,7 +310,7 @@ fn every_form_has_an_exact_answer() {
         if sql.starts_with("SELECT u.*") {
             assert_eq!(
                 store.try_run(sql, &[]).unwrap_err().code,
-                ErrorCode::SyntaxError
+                ErrorCode::Unsupported
             );
         } else {
             assert_eq!(store.rows(sql), *expected, "{sql}");
@@ -471,6 +471,233 @@ fn parameters_take_the_type_beside_them() {
         .try_run("SELECT i FROM t WHERE s = ?", &[long])
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::LimitExceeded);
+}
+
+/// DEC-004: a form of a later position is told apart from malformed text.
+#[test]
+fn later_forms_are_refused_with_span() {
+    let store = Store::new(
+        "later",
+        &[
+            "CREATE TABLE t (i BIGINT, s TEXT, at TIMESTAMP)",
+            "CREATE TABLE only (i BIGINT, user BIGINT)",
+        ],
+    );
+    for (sql, covered) in [
+        ("INSERT OR REPLACE INTO t (i) VALUES (1)", "OR"),
+        ("INSERT OR IGNORE INTO t (i) VALUES (1)", "OR"),
+        (
+            "INSERT INTO t AS a (i) VALUES (1) ON CONFLICT DO NOTHING",
+            "AS",
+        ),
+        ("INSERT INTO t (SELECT * FROM t)", "("),
+        ("INSERT INTO t (i) (SELECT i FROM t)", "("),
+        (
+            "INSERT INTO t (WITH c AS (SELECT i FROM t) SELECT * FROM c)",
+            "(",
+        ),
+        ("INSERT INTO t (i) VALUES (1) UNION ALL VALUES (2)", "UNION"),
+        ("INSERT INTO t VALUES (DEFAULT, 'x', NULL)", "DEFAULT"),
+        ("INSERT INTO t (i, s) VALUES (1, DEFAULT)", "DEFAULT"),
+        ("SELECT i FROM t AS OF SNAPSHOT 3", "AS"),
+        ("SELECT i FROM t a AS OF SNAPSHOT 3", "AS"),
+        ("SELECT i FROM t WHERE i = 1 AS OF SNAPSHOT 3", "AS"),
+        ("SELECT i FROM t ORDER BY i AS OF SNAPSHOT 3", "AS"),
+        ("EXPLAIN SELECT i FROM t AS OF SNAPSHOT 3", "AS"),
+        ("BEGIN AS OF SNAPSHOT 3", "AS"),
+        ("BEGIN TRANSACTION AS OF SNAPSHOT 3", "AS"),
+        ("CREATE TABLE u (i BIGINT, INDEX (i))", "INDEX"),
+        ("CREATE TABLE u (i BIGINT, KEY (i))", "KEY"),
+        (
+            "SELECT i FROM t WHERE i IN (WITH c AS (SELECT i FROM t) SELECT * FROM c)",
+            "(",
+        ),
+        (
+            "SELECT (WITH c AS (SELECT i FROM t) SELECT * FROM c) FROM t",
+            "(",
+        ),
+        ("SELECT i FROM LATERAL (SELECT i FROM t) AS d", "LATERAL"),
+        ("SELECT i FROM t WINDOW w AS (ORDER BY i)", "WINDOW"),
+        ("SELECT i FROM t WINDOW \"w\" AS (ORDER BY i)", "WINDOW"),
+        ("SELECT i FROM t FETCH FIRST 1 ROWS ONLY", "FETCH"),
+        ("SELECT i FROM t FETCH NEXT 1 ROWS ONLY", "FETCH"),
+        ("SELECT DOUBLE '1.5' FROM t", "DOUBLE"),
+        ("SELECT REAL '1.5' FROM t", "REAL"),
+        ("SELECT FLOAT '1.5' FROM t", "FLOAT"),
+        ("SELECT DOUBLE PRECISION '1.5' FROM t", "DOUBLE"),
+        (
+            "SELECT TIMESTAMPTZ '2024-01-01 00:00:00Z' FROM t",
+            "TIMESTAMPTZ",
+        ),
+        (
+            "SELECT TIMESTAMP WITH TIME ZONE '2024-01-01 00:00:00Z' FROM t",
+            "TIMESTAMP",
+        ),
+        ("CREATE TABLE u (x TIMESTAMP(6) WITH TIME ZONE)", "("),
+        ("SELECT at AT TIME ZONE 'UTC' FROM t", "AT"),
+        ("SELECT i FROM t WHERE at AT TIME ZONE 'UTC' IS NULL", "AT"),
+    ] {
+        assert_eq!(
+            store.refused(sql, &[]),
+            (ErrorCode::Unsupported, covered.into()),
+            "{sql}"
+        );
+    }
+    // The same words are names where nothing makes them a later form.
+    for sql in [
+        "SELECT i AS of FROM t",
+        "SELECT i FROM t AS of",
+        "SELECT i FROM t of",
+        "SELECT i FROM t AS OF",
+        "SELECT i FROM t window",
+        "SELECT i FROM t AS window",
+        "SELECT i FROM t window ORDER BY i",
+        "SELECT i FROM t fetch WHERE i = 1",
+        "SELECT i at, i window, s fetch, at FROM t of",
+        "SELECT COUNT(*) within FROM t",
+        "SELECT i FROM t semi",
+        "SELECT i FROM t AS anti",
+        "SELECT i FROM t many WHERE i = 1",
+        "SELECT i many, i semi, i anti FROM t",
+        "SELECT i FROM only",
+        "SELECT i FROM only AS t",
+        "SELECT i FROM only WHERE i = 1",
+        "SELECT user, only.user FROM only",
+    ] {
+        store.try_run(sql, &[]).expect(sql);
+    }
+    for sql in [
+        "SELECT i FROM t of snapshot",
+        "SELECT i FROM t window w",
+        "SELECT i FROM t fetch 1",
+    ] {
+        assert_eq!(store.refused(sql, &[]).0, ErrorCode::SyntaxError, "{sql}");
+    }
+    // DEC-018: the word or operator at the refused place decides.
+    for (sql, covered) in [
+        ("SELECT i FROM t WHERE s ILIKE 'a'", "ILIKE"),
+        ("SELECT s COLLATE \"C\" FROM t", "COLLATE"),
+        ("SELECT i << 1 FROM t", "<"),
+        ("SELECT 'a'\n'b' FROM t", "'b'"),
+        ("SELECT ~i FROM t", "~"),
+        ("SELECT i::TEXT FROM t", ":"),
+        ("SELECT \u{fc} FROM t", "\u{fc}"),
+        ("SELECT $1 FROM t", "$"),
+        ("SELECT ?1 FROM t", "?"),
+        ("SELECT 0x1F FROM t", "0x1F"),
+        ("SELECT 1_000 FROM t", "1_000"),
+        ("SELECT 1 WHERE TRUE", "WHERE"),
+        ("SELECT 1 UNION SELECT 2", "UNION"),
+        ("SELECT 1 LIMIT 1", "LIMIT"),
+        ("SELECT i INTO u FROM t", "INTO"),
+        ("SELECT i FROM t WHERE (i, s) = (1, 'a')", ","),
+        ("SELECT i FROM generate_series(1, 2)", "("),
+        ("SELECT i FROM t OFFSET 1 LIMIT 1", "LIMIT"),
+        ("SELECT i FROM t LIMIT ALL", "ALL"),
+        ("SELECT i FROM t GROUP BY ALL", "ALL"),
+        ("SELECT SUM(ALL i) FROM t", "ALL"),
+        ("SELECT SUM(i ORDER BY i) FROM t", "ORDER"),
+        ("SELECT a.t.i FROM t", "."),
+        ("SELECT i = i IS NULL FROM t", "IS"),
+        ("SELECT i IS NULL = TRUE FROM t", "="),
+        ("SELECT i IS NULL IS NULL FROM t", "IS"),
+        ("SELECT i = NOT TRUE FROM t", "NOT"),
+        ("SELECT i BETWEEN SYMMETRIC 1 AND 2 FROM t", "SYMMETRIC"),
+        ("SELECT i = ALL (SELECT i FROM t) FROM t", "ALL"),
+        ("SELECT t.* FROM t", "*"),
+        ("SELECT COUNT(t.*) FROM t", "*"),
+        ("SELECT i FROM t ORDER BY t.*", "*"),
+        ("SELECT main.t.* FROM t", "*"),
+        ("SELECT i FROM ONLY t", "ONLY"),
+        ("SELECT i FROM t SEMI JOIN only ON i = user", "SEMI"),
+        ("SELECT i FROM t x ANTI JOIN only ON i = user", "ANTI"),
+        (
+            "SELECT i FROM t AS x MANY TO ONE JOIN only ON i = user",
+            "MANY",
+        ),
+        (
+            "SELECT i FROM t INNER MANY TO ONE JOIN only ON i = user",
+            "INNER",
+        ),
+        (
+            "SELECT i FROM t x LEFT MANY TO ONE JOIN only ON i = user",
+            "LEFT",
+        ),
+        ("SELECT CURRENT_DATE FROM t", "CURRENT_DATE"),
+        ("SELECT i FROM t WHERE s = user", "user"),
+        (
+            "INSERT INTO t (at) VALUES (CURRENT_TIMESTAMP)",
+            "CURRENT_TIMESTAMP",
+        ),
+        (
+            "CREATE TABLE u (i BIGINT UNIQUE INITIALLY DEFERRED)",
+            "INITIALLY",
+        ),
+        (
+            "CREATE TABLE u (i BIGINT NOT NULL NOT DEFERRABLE)",
+            "DEFERRABLE",
+        ),
+        (
+            "CREATE TABLE u (i BIGINT, UNIQUE (i) NOT ENFORCED)",
+            "ENFORCED",
+        ),
+        ("CREATE TABLE u (i BIGINT CHECK (i > 0) NOT VALID)", "VALID"),
+        ("CREATE TABLE u (i BIGINT ARRAY)", "ARRAY"),
+        ("COMMIT PREPARED 'x'", "PREPARED"),
+        ("ROLLBACK PREPARED 'x'", "PREPARED"),
+        ("TABLE t UNION TABLE t", "TABLE"),
+        ("TABLE t INTERSECT TABLE t", "TABLE"),
+        ("TABLE t EXCEPT TABLE t", "TABLE"),
+        ("TABLE t OFFSET 1", "TABLE"),
+        ("TABLE t FETCH FIRST ROW ONLY", "TABLE"),
+        ("SELECT i IN (VALUES (1)) FROM t", "("),
+        ("SELECT DATE '2024-01-01' FROM t", "DATE"),
+        ("SELECT E'x' FROM t", "E"),
+        ("TABLE t", "TABLE"),
+        ("DESC t", "DESC"),
+        ("END", "END"),
+        ("START TRANSACTION", "START"),
+        ("BEGIN READ ONLY", "READ"),
+        ("BEGIN NOT DEFERRABLE", "NOT"),
+        ("COMMIT AND CHAIN", "AND"),
+        ("ROLLBACK TO a", "TO"),
+        ("DESCRIBE SELECT i FROM t", "SELECT"),
+        ("CREATE TABLE u AS SELECT i FROM t", "AS"),
+        ("CREATE TABLE u (LIKE t)", "LIKE"),
+        ("CREATE TABLE u (i BIGINT UNIQUE NULLS DISTINCT)", "NULLS"),
+    ] {
+        assert_eq!(
+            store.refused(sql, &[]),
+            (ErrorCode::Unsupported, covered.into()),
+            "{sql}"
+        );
+    }
+    // Text that neither the standard nor PostgreSQL takes stays malformed.
+    for sql in [
+        "SELECT FROM t",
+        "SELECT i FROM WHERE",
+        "SELECT i i i FROM t",
+        "SELECT i FROM t WHERE",
+        "SELECT (i FROM t",
+        "SELECT i FROM t WHERE WHERE (i = 1)",
+        "SELECT i FROM t WHERE i == 1",
+        "SELECT ** FROM t",
+        "SELECT i FROM t WHERE (i, s = 1",
+        "SELECT {i} FROM t",
+        "SELECT 1z FROM t",
+        "SELECT i IS FROM t",
+        "SELECT i FROM t WHERE s IS IS NULL",
+        "SELECT CAST(i AS AS TEXT) FROM t",
+        "DROP DROP TABLE t",
+        "ALTER TABLE t COLUMN i",
+        "EXPLAIN EXPLAIN SELECT i FROM t",
+    ] {
+        assert_eq!(store.refused(sql, &[]).0, ErrorCode::SyntaxError, "{sql}");
+    }
+    // A quoted or qualified one is the name of a column.
+    for sql in ["SELECT \"user\" FROM t", "SELECT t.user FROM t"] {
+        assert_eq!(store.refused(sql, &[]).0, ErrorCode::UnknownColumn, "{sql}");
+    }
 }
 
 #[test]

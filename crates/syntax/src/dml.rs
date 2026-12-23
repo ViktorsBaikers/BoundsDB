@@ -40,13 +40,19 @@ fn in_row(mut error: Error, row: u64, at: usize, table: &Name, columns: &[Name])
 
 pub(crate) fn insert(c: &mut Cursor<'_>) -> Result<Insert, Error> {
     c.expect("insert")?;
+    if c.is("or") {
+        return Err(c.unsupported("INSERT OR"));
+    }
     c.expect("into")?;
     let table = name(c)?;
-    let columns = match c.is("(") {
+    if c.is("as") {
+        return Err(c.unsupported("an INSERT alias"));
+    }
+    let columns = match c.is("(") && !c.at_query() {
         true => list(c, name)?,
         false => Vec::new(),
     };
-    if ["select", "with", "default"].iter().any(|word| c.is(word)) {
+    if c.at_query() || ["select", "with", "default"].iter().any(|word| c.is(word)) {
         return Err(c.unsupported("INSERT without VALUES"));
     }
     c.expect("values")?;
@@ -55,7 +61,10 @@ pub(crate) fn insert(c: &mut Cursor<'_>) -> Result<Insert, Error> {
         let start = c.start();
         let (number, mut at) = (rows.len() as u64 + 1, 0);
         rows.push(list(c, |c| {
-            let value = expression(c);
+            let value = match c.is("default") {
+                true => Err(c.unsupported("DEFAULT")),
+                false => expression(c),
+            };
             let value = value.map_err(|error| in_row(error, number, at, &table, &columns));
             at += 1;
             value
@@ -81,6 +90,9 @@ pub(crate) fn begin(c: &mut Cursor<'_>) -> Result<Statement, Error> {
     if c.eat("transaction") && c.is("id") {
         return supplied_identity(c);
     }
+    if c.follows(&["not", "deferrable"]) {
+        return Err(c.unsupported("a transaction mode"));
+    }
     Ok(Statement::Begin { id: None })
 }
 
@@ -98,14 +110,26 @@ fn supplied_identity(c: &mut Cursor<'_>) -> Result<Statement, Error> {
     Ok(Statement::Begin { id: Some(id) })
 }
 
+/// What may follow `COMMIT` or `ROLLBACK`; `AND [NO] CHAIN` is refused.
+fn end_of_transaction(c: &mut Cursor<'_>) -> Result<(), Error> {
+    c.eat("transaction");
+    if c.is("and") && (c.next_is("chain") || c.next_is("no")) {
+        return Err(c.unsupported("a chained transaction"));
+    }
+    Ok(())
+}
+
 pub(crate) fn commit(c: &mut Cursor<'_>) -> Result<Statement, Error> {
     c.expect("commit")?;
-    c.eat("transaction");
+    end_of_transaction(c)?;
     Ok(Statement::Commit)
 }
 
 pub(crate) fn rollback(c: &mut Cursor<'_>) -> Result<Statement, Error> {
     c.expect("rollback")?;
-    c.eat("transaction");
+    end_of_transaction(c)?;
+    if c.is("to") && c.value_at(1) {
+        return Err(c.unsupported("ROLLBACK TO"));
+    }
     Ok(Statement::Rollback)
 }

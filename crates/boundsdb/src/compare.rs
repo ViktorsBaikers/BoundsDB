@@ -1,4 +1,4 @@
-use boundsdb_types::{DataType, Error, ErrorCode, Revision, Value, Wide};
+use boundsdb_types::{DataType, Error, ErrorCode, Revision, Span, Value, Wide};
 
 use crate::Database;
 
@@ -37,32 +37,57 @@ fn subtract(candidate: &Value, baseline: &Value, data_type: DataType) -> Result<
     let (Some((c, _)), Some((b, _))) = (candidate.numeric(), baseline.numeric()) else {
         return Ok(Value::Null);
     };
+    let overflow = || {
+        let message = format!("the difference does not fit {data_type}");
+        Error::new(ErrorCode::ArithmeticOverflow, message)
+    };
     let difference = Wide::product(c, 1).checked_sub(Wide::product(b, 1));
-    let overflow = || Error::new(ErrorCode::ArithmeticOverflow, "a difference does not fit");
-    Value::from_wide(difference.ok_or_else(overflow)?, data_type)
+    Value::from_wide(difference.ok_or_else(overflow)?, data_type).map_err(|_| overflow())
 }
 
 impl Database {
     /// Compares two expressions over the newest revision.
     pub fn compare(&self, request: &Comparison<'_>) -> Result<ComparisonResult, Error> {
         let root = self.store.root();
-        let plan = boundsdb_binder::bind_comparison(
+        let mut plan = boundsdb_binder::bind_comparison(
             root.catalog(),
             request.table,
             request.baseline,
             request.candidate,
             request.filter,
         )?;
+        // Each input is its own text, so two of their spans can be equal. The
+        // run gets the number of the input in place of each span, on line zero,
+        // which no text has.
+        let spans = std::mem::take(&mut plan.query.spans);
+        let mark = |input| Span {
+            start: input,
+            end: input,
+            line: 0,
+            column: 0,
+        };
+        plan.query.spans.aggregates = vec![mark(0), mark(1)];
+        plan.query.spans.filter = Some(mark(2));
         let rows = root.rows(plan.query.table);
-        let totals = boundsdb_runtime::run(&plan.query, rows, &[])?;
+        let totals = boundsdb_runtime::run(&plan.query, rows, &[]).map_err(|mut error| {
+            let Some(found) = error.span.filter(|span| span.line == 0) else {
+                return error;
+            };
+            let input = found.start as usize;
+            error.span = spans.aggregates.get(input).copied().or(spans.filter);
+            error.with("input", ["baseline", "candidate", "filter"][input])
+        })?;
         let data_type = plan.data_type;
         let mut totals = totals.into_iter().flatten();
-        let mut total = || {
+        let mut total = |input| {
             let missing = || Error::new(ErrorCode::Corrupt, "a total is missing");
-            totals.next().ok_or_else(missing)?.widen(data_type)
+            let value = totals.next().ok_or_else(missing)?;
+            value
+                .widen(data_type)
+                .map_err(|error| error.with("input", input))
         };
-        let baseline = total()?;
-        let candidate = total()?;
+        let baseline = total("baseline")?;
+        let candidate = total("candidate")?;
         let difference = subtract(&candidate, &baseline, data_type)?;
         Ok(ComparisonResult {
             table: request.table.to_owned(),

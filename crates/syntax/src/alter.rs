@@ -8,7 +8,8 @@ use crate::cursor::Cursor;
 /// Refuses a form that this dialect does not have; a statement that stops short
 /// is a syntax error.
 fn other(c: &Cursor<'_>, form: &str, expected: &str) -> Error {
-    match c.at_end() || c.is(";") {
+    // No statement goes to `TO` or `COLUMN` directly here.
+    match c.at_end() || c.is(";") || c.is("to") || c.is("column") || c.doubled() {
         true => c.syntax(expected),
         false => c.unsupported(form),
     }
@@ -91,6 +92,9 @@ pub(crate) fn show(c: &mut Cursor<'_>) -> Result<Statement, Error> {
 
 pub(crate) fn describe(c: &mut Cursor<'_>) -> Result<Statement, Error> {
     c.advance();
+    if c.is("select") || (c.is("view") || c.is("table")) && c.name_at(1) {
+        return Err(c.unsupported("this DESCRIBE form"));
+    }
     let table = name(c)?;
     Ok(Statement::Describe { table })
 }

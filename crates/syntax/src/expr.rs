@@ -79,12 +79,28 @@ fn comparison(c: &mut Cursor<'_>) -> Parsed {
         return Ok(left);
     };
     c.advance();
+    if c.is("not") {
+        return not_operand(c);
+    }
     let right = additive(c)?;
     let expr = binary(c, op, left, right, start)?;
     if COMPARISONS.iter().any(|(symbol, _)| c.is(symbol)) {
         return Err(c.syntax("comparisons do not chain").into());
     }
+    if PREDICATES.iter().any(|k| c.is(k)) {
+        // PostgreSQL tests a comparison; it is read, then refused.
+        let refusal = c.unsupported("a predicate of a comparison");
+        one_predicate(c, expr, start)?;
+        return Err(refusal.into());
+    }
     Ok(expr)
+}
+
+/// `a = NOT b`, which PostgreSQL takes: the operand is read, then refused.
+fn not_operand(c: &mut Cursor<'_>) -> Parsed {
+    let refusal = c.unsupported("NOT as an operand");
+    negation(c)?;
+    Err(refusal.into())
 }
 
 fn binary(
@@ -194,6 +210,54 @@ fn literal(c: &mut Cursor<'_>, value: Value) -> Parsed {
     node(c, ExprKind::Literal(value), start)
 }
 
+/// The names of types, which PostgreSQL takes before a string.
+const TYPE_NAMES: [&str; 32] = [
+    "bigint",
+    "bit",
+    "bool",
+    "boolean",
+    "bytea",
+    "bytes",
+    "char",
+    "character",
+    "date",
+    "decimal",
+    "double",
+    "float",
+    "float4",
+    "float8",
+    "hugeint",
+    "int",
+    "int2",
+    "int4",
+    "int8",
+    "integer",
+    "interval",
+    "json",
+    "jsonb",
+    "numeric",
+    "real",
+    "smallint",
+    "text",
+    "time",
+    "timestamp",
+    "timestamptz",
+    "uuid",
+    "varchar",
+];
+
+/// Whether a literal with its type before it, as `DATE '2024-01-01'`, or with a
+/// prefix, as `E'x'`, stands here.
+fn later_literal(c: &Cursor<'_>) -> bool {
+    let text_at = |ahead| matches!(c.kind_at(ahead), TokenKind::Text(_));
+    TYPE_NAMES.iter().any(|word| c.is(word)) && text_at(1)
+        || ["b", "e", "n"].iter().any(|word| c.is(word)) && c.touches_next() && text_at(1)
+        || c.follows(&["double", "precision"]) && text_at(2)
+        || (c.is("time") || c.is("timestamp"))
+            && (c.next_is("with") || c.next_is("without"))
+            && c.ahead_is(2, "time")
+}
+
 fn primary(c: &mut Cursor<'_>) -> Parsed {
     let start = c.start();
     match c.kind() {
@@ -210,12 +274,18 @@ fn primary(c: &mut Cursor<'_>) -> Parsed {
         TokenKind::Question => return parameter(c),
         _ => {}
     }
+    if later_literal(c) {
+        return Err(c.unsupported("a literal with a type or a prefix").into());
+    }
+    if c.at_query() {
+        return Err(c.unsupported("a subquery").into());
+    }
     if c.is("(") {
-        if c.next_is("select") {
-            return Err(c.unsupported("a subquery").into());
-        }
         c.advance();
         let expr = nested(c)?;
+        if c.is(",") && c.balanced() {
+            return row_value(c);
+        }
         c.expect(")")?;
         return Ok(expr);
     }
@@ -240,9 +310,18 @@ fn primary(c: &mut Cursor<'_>) -> Parsed {
     }
     let mut name = c.name()?;
     let mut table = None;
-    if c.eat(".") {
+    if c.is(".") && !c.next_is("*") {
+        c.advance();
         table = Some(name);
         name = c.name()?;
+    }
+    // `t.*` and `s.t.*` are forms of a later position.
+    if c.is(".") && c.next_is("*") {
+        c.advance();
+        return Err(c.unsupported("every column of one table").into());
+    }
+    if c.is(".") && c.name_at(1) {
+        return Err(c.unsupported("a name of three parts").into());
     }
     node(c, ExprKind::Column { table, name }, start)
 }
@@ -287,6 +366,8 @@ fn call(c: &mut Cursor<'_>) -> Parsed {
         coalesce(c)
     } else if c.is("nullif") {
         nullif(c)
+    } else if c.at_reserved() && !["all", "left", "right", "unique"].iter().any(|w| c.is(w)) {
+        Err(c.syntax("expected a value").into())
     } else {
         Err(c.unsupported("this function").into())
     }
@@ -298,8 +379,11 @@ fn aggregate(
     argument: Option<Box<Expr>>,
     start: usize,
 ) -> Parsed {
+    if c.is("order") && c.next_is("by") {
+        return Err(c.unsupported("an ordered aggregate").into());
+    }
     c.expect(")")?;
-    if c.is("filter") || c.is("over") {
+    if c.is("filter") || c.is("over") || c.is("within") && c.next_is("group") {
         return Err(c.unsupported("an aggregate filter or window").into());
     }
     node(c, ExprKind::Aggregate { function, argument }, start)
@@ -326,6 +410,9 @@ fn count(c: &mut Cursor<'_>) -> Parsed {
 fn argument(c: &mut Cursor<'_>, function: AggregateFunction, start: usize) -> Parsed {
     if c.is("distinct") {
         return Err(c.unsupported("DISTINCT").into());
+    }
+    if c.is("all") && c.value_at(1) {
+        return Err(c.unsupported("ALL in an aggregate").into());
     }
     let argument = nested(c)?;
     aggregate(c, function, Some(argument), start)
@@ -388,6 +475,9 @@ fn cast(c: &mut Cursor<'_>) -> Parsed {
 
 fn parameter(c: &mut Cursor<'_>) -> Parsed {
     let start = c.start();
+    if c.touches_next() && matches!(c.kind_at(1), TokenKind::Integer) {
+        return Err(c.unsupported("a numbered parameter").into());
+    }
     let number = c.parameter()?;
     node(c, ExprKind::Parameter(number), start)
 }
@@ -402,9 +492,41 @@ fn not(c: &mut Cursor<'_>) -> Parsed {
     node(c, ExprKind::Unary { op, operand }, start)
 }
 
-/// `IS NULL`, `BETWEEN` and `IN`, the last two possibly negated. Predicates and
-/// comparisons do not chain.
+/// `(a, b)` is read to its end, so that only a whole row value is refused as one.
+fn row_value(c: &mut Cursor<'_>) -> Parsed {
+    let refusal = c.unsupported("a row value");
+    while c.eat(",") {
+        nested(c)?;
+    }
+    c.expect(")")?;
+    Err(refusal.into())
+}
+
+/// One predicate. Predicates and comparisons do not chain; where PostgreSQL goes
+/// on, what follows is read and then refused.
 fn predicate(c: &mut Cursor<'_>, operand: Box<Expr>, start: usize) -> Parsed {
+    let tests_null = c.is("is");
+    let expr = one_predicate(c, operand, start)?;
+    let compared = COMPARISONS.iter().any(|(symbol, _)| c.is(symbol));
+    let tested = PREDICATES.iter().any(|k| c.is(k));
+    if compared || tested && (tests_null || c.is("is")) {
+        let refusal = c.unsupported("going on from a predicate");
+        if compared {
+            c.advance();
+            additive(c)?;
+        } else {
+            one_predicate(c, expr, start)?;
+        }
+        return Err(refusal.into());
+    }
+    if tested {
+        return Err(c.syntax("predicates do not chain").into());
+    }
+    Ok(expr)
+}
+
+/// `IS NULL`, `BETWEEN` and `IN`, the last two possibly negated.
+fn one_predicate(c: &mut Cursor<'_>, operand: Box<Expr>, start: usize) -> Parsed {
     let negated = c.eat("not");
     let expr = if !negated && c.eat("is") {
         is_null(c, operand, start)?
@@ -417,15 +539,19 @@ fn predicate(c: &mut Cursor<'_>, operand: Box<Expr>, start: usize) -> Parsed {
     } else {
         return Err(c.syntax("expected BETWEEN or IN").into());
     };
-    let chained = COMPARISONS.iter().any(|(symbol, _)| c.is(symbol));
-    if chained || PREDICATES.iter().any(|k| c.is(k)) {
-        return Err(c.syntax("predicates do not chain").into());
-    }
     Ok(expr)
 }
 
 fn is_null(c: &mut Cursor<'_>, operand: Box<Expr>, start: usize) -> Parsed {
     let negated = c.eat("not");
+    // No reader of SQL has `IS` end here.
+    let never = [
+        ";", ")", ",", "and", "as", "else", "end", "from", "group", "is", "limit", "not", "or",
+        "order", "then", "where",
+    ];
+    if c.at_end() || never.iter().any(|word| c.is(word)) {
+        return Err(c.syntax("expected NULL").into());
+    }
     if !c.is("null") {
         return Err(c.unsupported("IS with anything but NULL").into());
     }
@@ -434,6 +560,9 @@ fn is_null(c: &mut Cursor<'_>, operand: Box<Expr>, start: usize) -> Parsed {
 }
 
 fn between(c: &mut Cursor<'_>, negated: bool, operand: Box<Expr>, start: usize) -> Parsed {
+    if (c.is("symmetric") || c.is("asymmetric")) && c.value_at(1) {
+        return Err(c.unsupported("BETWEEN SYMMETRIC").into());
+    }
     let low = additive(c)?;
     c.expect("and")?;
     let high = additive(c)?;
@@ -447,7 +576,7 @@ fn between(c: &mut Cursor<'_>, negated: bool, operand: Box<Expr>, start: usize) 
 }
 
 fn in_list(c: &mut Cursor<'_>, negated: bool, operand: Box<Expr>, start: usize) -> Parsed {
-    if c.is("(") && c.next_is("select") {
+    if c.at_query() {
         return Err(c.unsupported("a subquery").into());
     }
     let items = list(c)?;

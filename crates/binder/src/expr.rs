@@ -10,6 +10,26 @@ use boundsdb_types::{
 use crate::plan::Aggregate;
 use crate::{at, unsupported};
 
+/// Functions that PostgreSQL calls without parentheses.
+const CALLS: [&str; 8] = [
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "current_user",
+    "localtime",
+    "localtimestamp",
+    "session_user",
+    "user",
+];
+
+/// Whether a call of one of [`CALLS`] is written here rather than a column. A
+/// quoted name is longer in the statement than its text.
+fn is_call(table: Option<&Name>, name: &Name) -> bool {
+    table.is_none()
+        && name.span.end - name.span.start == name.text.len() as u64
+        && CALLS.contains(&name.text.as_str())
+}
+
 /// What an expression may refer to, and the bound size so far.
 pub(crate) struct Binder<'a> {
     table: Option<&'a Table>,
@@ -335,6 +355,9 @@ impl<'a> Binder<'a> {
 
     fn column(&mut self, table: Option<&Name>, name: &Name, span: Span) -> Result<Expr, Error> {
         let Some(scope) = self.table else {
+            if is_call(table, name) {
+                return Err(unsupported(&name.text, name.span));
+            }
             let message = "a column cannot be named here";
             return Err(at(ErrorCode::InvalidArgument, message, span));
         };
@@ -343,6 +366,9 @@ impl<'a> Binder<'a> {
             return Err(at(ErrorCode::UnknownTable, message, table.span).with("table", &table.text));
         }
         let column = scope.column(&name.text).ok_or_else(|| {
+            if is_call(table, name) {
+                return unsupported(&name.text, name.span);
+            }
             let message = format!("table {} has no column {}", scope.name, name.text);
             at(ErrorCode::UnknownColumn, message, name.span)
                 .with("table", &scope.name)

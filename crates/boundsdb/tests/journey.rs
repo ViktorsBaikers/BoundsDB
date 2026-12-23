@@ -285,8 +285,7 @@ fn prepared_statement_never_reads_another_catalog() {
             };
             let error = refused(&database, session, &prepared);
             assert!(error.span.is_some(), "case {case}, {secret}: {error}");
-            let refusals = [ErrorCode::Unsupported, ErrorCode::SchemaChanged];
-            assert!(refusals.contains(&error.code), "case {case}: {error}");
+            assert_eq!(error.code, ErrorCode::SchemaChanged, "case {case}: {error}");
         }
     }
     another_open_is_another_database();
@@ -384,19 +383,18 @@ fn a_comparison_filter_is_never_ignored() {
     let temp = Temp::new("filter");
     let database = Database::init(&temp.0.join("db")).unwrap();
     load(&database);
-    let result = database.compare(&Comparison {
-        table: "usage",
-        baseline: "2 * units",
-        candidate: CANDIDATE,
-        filter: Some("class = 'L'"),
-    });
-    match result {
-        Ok(found) => assert_eq!(
-            [found.baseline, found.candidate, found.difference].map(|total| total.to_string()),
-            ["440", "220", "-220"]
-        ),
-        Err(error) => assert_eq!(error.code, ErrorCode::Unsupported, "{error}"),
-    }
+    let found = database
+        .compare(&Comparison {
+            table: "usage",
+            baseline: "2 * units",
+            candidate: CANDIDATE,
+            filter: Some("class = 'L'"),
+        })
+        .unwrap();
+    assert_eq!(
+        [found.baseline, found.candidate, found.difference].map(|total| total.to_string()),
+        ["440", "220", "-220"]
+    );
 }
 
 #[test]

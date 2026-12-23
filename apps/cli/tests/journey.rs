@@ -205,28 +205,19 @@ fn interrupt_exits_130() {
     assert_eq!(child.wait().unwrap().code(), Some(130));
 }
 
-/// A command that a later slice adds. Until then it is refused as UNSUPPORTED;
-/// an answer contains `shows`. It never changes the store.
-fn reads_or_refuses(db: &str, args: &[&str], shows: &str) -> Option<String> {
+/// A command that only reads: its answer contains `shows`, and it never changes
+/// the store.
+fn reads(db: &str, args: &[&str], shows: &str) {
     let before = lines(&["doctor", db]);
-    let out = run(args);
+    let said = lines(args).join("\n");
     assert_eq!(lines(&["doctor", db]), before, "{args:?}");
-    let err = String::from_utf8(out.stderr).unwrap();
-    if out.status.code() == Some(0) {
-        assert_eq!(err, "", "{args:?}");
-        let said = String::from_utf8(out.stdout).unwrap();
-        assert!(said.contains(shows), "{args:?}: {said}");
-        // A lookup of an unused identity never says committed, or at what revision.
-        if let Some((_, transaction)) = said.split_once(r#""transaction":"#) {
-            for wrong in [r#""committed""#, r#""revision""#] {
-                assert!(!transaction.contains(wrong), "{said}");
-            }
+    assert!(said.contains(shows), "{args:?}: {said}");
+    // A lookup of an unused identity never says committed, or at what revision.
+    if let Some((_, transaction)) = said.split_once(r#""transaction":"#) {
+        for wrong in [r#""committed""#, r#""revision""#] {
+            assert!(!transaction.contains(wrong), "{said}");
         }
-        return None;
     }
-    assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
-    assert!(err.contains(r#""code":"UNSUPPORTED""#), "{args:?}: {err}");
-    Some(err)
 }
 
 #[test]
@@ -242,9 +233,7 @@ fn errors_use_registered_exit_codes() {
     let sql = |text: &str, code| refused(&["sql", &db, "-c", text], code);
     sql("SELEC 1", ErrorCode::SyntaxError);
     sql("DELETE FROM usage", ErrorCode::Unsupported);
-    if let Some(error) = reads_or_refuses(&db, &["sql", &db, "-c", "SHOW TABLES"], "usage") {
-        assert!(error.contains(r#""span":{"#), "{error}");
-    }
+    reads(&db, &["sql", &db, "-c", "SHOW TABLES"], "usage");
     sql("SELECT units FROM nowhere", ErrorCode::UnknownTable);
     sql("CREATE TABLE usage (a TEXT)", ErrorCode::DuplicateName);
     sql("SELECT units + class FROM usage", ErrorCode::TypeMismatch);
@@ -269,10 +258,10 @@ fn errors_use_registered_exit_codes() {
         ErrorCode::NotADatabase,
     );
     refused(&["sql"], ErrorCode::InvalidArgument);
-    reads_or_refuses(&db, &["catalog", &db], "usage");
+    reads(&db, &["catalog", &db], "usage");
     let id = "0".repeat(32);
     let lookup = ["doctor", &db, "--transaction", &id];
-    reads_or_refuses(&db, &lookup, r#""status":"not_committed""#);
+    reads(&db, &lookup, r#""status":"not_committed""#);
     let held = boundsdb::Database::open(Path::new(&db)).unwrap();
     refused(&["sql", &db, "-c", ""], ErrorCode::DbBusy);
     drop(held);

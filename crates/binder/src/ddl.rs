@@ -128,10 +128,6 @@ pub(crate) fn drop_column(table: &Name, column: &Name, catalog: &Catalog) -> Res
     checked(catalog, change, column.span)
 }
 
-pub(crate) fn show_tables(_span: Span) -> Result<Plan, Error> {
-    Ok(Plan::ShowTables)
-}
-
 pub(crate) fn describe(table: &Name, catalog: &Catalog) -> Result<Plan, Error> {
     Ok(Plan::Describe(find_table(catalog, table)?.id))
 }

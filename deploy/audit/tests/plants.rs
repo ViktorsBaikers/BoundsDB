@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::linux::net::SocketAddrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::{SocketAddr, UnixListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -17,8 +17,21 @@ fn repository() -> PathBuf {
     fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
 }
 
+/// Waits for any other run of these tests in this checkout: runs share the
+/// plant's socket name and, under one target directory, the tests' folders.
+/// Held until the process ends, so a killed run blocks nothing.
+fn one_run_at_a_time() {
+    static LOCK: OnceLock<fs::File> = OnceLock::new();
+    LOCK.get_or_init(|| {
+        let shared = fs::File::open(repository().join("fixtures/audit/subprocess")).unwrap();
+        shared.lock().unwrap();
+        shared
+    });
+}
+
 /// An empty directory of one test.
 fn scratch(test: &str) -> PathBuf {
+    one_run_at_a_time();
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -102,6 +115,7 @@ fn plant_socket() -> Vec<u8> {
 fn subprocess_report() -> &'static (PathBuf, String, usize) {
     static REPORT: OnceLock<(PathBuf, String, usize)> = OnceLock::new();
     REPORT.get_or_init(|| {
+        one_run_at_a_time();
         let address = SocketAddr::from_abstract_name(plant_socket()).unwrap();
         let listener = UnixListener::bind_addr(&address).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -476,6 +490,52 @@ fn record_binds_the_sources() {
     );
     assert!(!said.contains("library/core"), "{said}");
     assert!(!said.contains("not readable"), "{said}");
+
+    // A library file that is itself a link is library source, a `..` out of the
+    // library is not. A stand-in `rustc` names a sysroot that holds such a file.
+    let sysroot = dir.join("sysroot");
+    let src = sysroot.join("lib/rustlib/src");
+    fs::create_dir_all(&src).unwrap();
+    let linked = src.join("linked.rs");
+    let _ = fs::remove_file(&linked);
+    symlink(&outside, &linked).unwrap();
+    let locked = repository().join("Cargo.lock");
+    let escape = src
+        .join("../".repeat(64))
+        .join(locked.strip_prefix("/").unwrap());
+    let added = [&linked, &escape]
+        .map(|p| format!("source {} {}\n", digest(p), p.display()))
+        .concat();
+    fs::write(
+        &record,
+        format!("{}{added}{}", &whole[..last], &whole[last..]),
+    )
+    .unwrap();
+    let stand_in = dir.join("rustc");
+    let script = format!(
+        "#!/bin/sh\n[ \"$*\" = '--print sysroot' ] && exec echo '{}'\nexec rustc \"$@\"\n",
+        sysroot.display()
+    );
+    fs::write(&stand_in, script).unwrap();
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).unwrap();
+    let ran = Command::new(env!("CARGO_BIN_EXE_boundsdb-audit"))
+        .env("RUSTC", &stand_in)
+        .arg("--artifact")
+        .arg(&artifact)
+        .args(["--manifest", manifest_path, "--allowed"])
+        .arg(&list)
+        .output()
+        .unwrap();
+    let said = String::from_utf8(ran.stdout).unwrap();
+    assert_eq!(
+        lines(&said, "FAIL source: compiled from outside"),
+        [format!(
+            "FAIL source: compiled from outside the repository: {}",
+            locked.display()
+        )]
+    );
+    assert!(!said.contains("since the build"), "{said}");
+    assert!(!said.contains("FAIL build record"), "{said}");
     fs::write(&record, whole).unwrap();
 
     // A source that the walk finds is read, though nothing compiled it.

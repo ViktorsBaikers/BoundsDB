@@ -50,6 +50,11 @@ impl Lexed {
         self.spanned(Error::new(ErrorCode::SyntaxError, why), start, end)
     }
 
+    fn later(&self, start: usize, end: usize, what: &str) -> Error {
+        let message = format!("{what} is not supported");
+        self.spanned(Error::new(ErrorCode::Unsupported, message), start, end)
+    }
+
     fn spanned(&self, mut error: Error, start: usize, end: usize) -> Error {
         error.span = Some(self.span(start, end));
         error
@@ -62,6 +67,29 @@ fn line_feeds(bytes: &[u8]) -> Vec<usize> {
 
 fn is_word(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// An integer in base 2, 8 or 16, or digits that `_` parts, as PostgreSQL
+/// writes them.
+fn postgres_number(written: &[u8]) -> bool {
+    if let [b'0', base, rest @ ..] = written {
+        let radix = match base | 0x20 {
+            b'x' => 16,
+            b'o' => 8,
+            b'b' => 2,
+            _ => 0,
+        };
+        if radix > 0 {
+            return !rest.is_empty()
+                && rest
+                    .iter()
+                    .all(|&b| b == b'_' || char::from(b).is_digit(radix));
+        }
+    }
+    let digit = |at: usize| written.get(at).is_some_and(u8::is_ascii_digit);
+    written.iter().enumerate().all(|(at, &b)| {
+        b.is_ascii_digit() || b == b'.' || b == b'_' && at > 0 && digit(at - 1) && digit(at + 1)
+    })
 }
 
 /// The end of a quoted run that opens at `start`, and its text with each
@@ -161,7 +189,11 @@ pub(crate) fn lex(text: &str) -> Result<Lexed, Error> {
                 }
             }
             if bytes.get(end).is_some_and(|&b| is_word(b)) {
-                return Err(lexed.error(start, end + 1, "a bad number"));
+                let last = run(start, |b| is_word(b) || b == b'.');
+                return Err(match postgres_number(&bytes[start..last]) {
+                    true => lexed.later(start, last, "this way to write a number"),
+                    false => lexed.error(start, end + 1, "a bad number"),
+                });
             }
             (end, kind)
         } else if is_word(byte) {
@@ -176,8 +208,15 @@ pub(crate) fn lex(text: &str) -> Result<Lexed, Error> {
         } else if b"(),.;+-*/%=<>".contains(&byte) {
             (at + 1, TokenKind::Symbol)
         } else {
-            let width = text[at..].chars().next().map_or(1, char::len_utf8);
-            return Err(lexed.error(start, at + width, "an unexpected character"));
+            let found = text[at..].chars().next().unwrap_or_default();
+            let end = at + found.len_utf8();
+            // PostgreSQL has these in operators, casts, arrays and parameters,
+            // and takes any letter in a name.
+            let known = "~!@#^&|$:[]".contains(found) || !found.is_ascii() && found.is_alphabetic();
+            return Err(match known {
+                true => lexed.later(start, end, "this character"),
+                false => lexed.error(start, end, "an unexpected character"),
+            });
         };
         if lexed.tokens.len() == limits::MAX_TOKENS {
             let error = limit_exceeded("MAX_TOKENS", limits::MAX_TOKENS);
