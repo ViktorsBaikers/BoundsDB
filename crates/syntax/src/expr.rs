@@ -561,7 +561,7 @@ fn is_null(c: &mut Cursor<'_>, operand: Box<Expr>, start: usize) -> Parsed {
 
 fn between(c: &mut Cursor<'_>, negated: bool, operand: Box<Expr>, start: usize) -> Parsed {
     if (c.is("symmetric") || c.is("asymmetric")) && c.value_at(1) {
-        return Err(c.unsupported("BETWEEN SYMMETRIC").into());
+        return Err(c.unsupported_words("BETWEEN SYMMETRIC", 1, 0).into());
     }
     let low = additive(c)?;
     c.expect("and")?;

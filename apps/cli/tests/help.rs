@@ -4,6 +4,7 @@
 mod common;
 
 use common::Temp;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -89,11 +90,23 @@ fn help_lists_every_error_code() {
     let expected: Vec<String> = ErrorCode::ALL
         .iter()
         .map(|&code| {
-            let action = Error::new(code, "").action().to_owned();
+            let mut action = Error::new(code, "").action().to_owned();
+            if code == ErrorCode::LimitExceeded {
+                action.push_str(" An error about certain limits prints its own next step.");
+            }
             format!("{} (exit {}): {action}", code.as_str(), code.exit())
         })
         .collect();
-    assert_eq!(errors.lines().collect::<Vec<_>>(), expected);
+    let lines: Vec<&str> = errors.lines().collect();
+    let (codes, others) = lines.split_at(expected.len());
+    assert_eq!(codes, expected);
+    assert_eq!(
+        others,
+        [
+            "exit 0: success, also the end of a terminal session in which statements were refused.",
+            "exit 130 (interrupted): look the identity up as in `boundsdb help recovery`.",
+        ]
+    );
 }
 
 #[test]
@@ -140,6 +153,162 @@ fn recovery_example_runs() {
     ] {
         assert!(text.contains(sentence), "{text}");
     }
+}
+
+/// The keys of every object of a line, in order, under the keys that lead to it.
+fn keys(line: &str) -> BTreeMap<String, Vec<String>> {
+    let mut found = BTreeMap::<String, Vec<String>>::new();
+    // The open objects and arrays: the path of each, and whether it is an array.
+    let mut open: Vec<(String, bool)> = Vec::new();
+    let mut key = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' | '[' => {
+                let path = match open.last() {
+                    None => String::new(),
+                    Some((path, true)) => path.clone(),
+                    Some((path, false)) => format!("{path}.{key}"),
+                };
+                open.push((path, c == '['));
+            }
+            '}' | ']' => {
+                open.pop();
+            }
+            '"' => {
+                let mut text = String::new();
+                while let Some(c) = chars.next().filter(|&c| c != '"') {
+                    text.push(c);
+                    if c == '\\' {
+                        text.extend(chars.next());
+                    }
+                }
+                if chars.peek() == Some(&':') {
+                    let (path, _) = open.last().expect("a key stands in an object");
+                    let at = found.entry(path.clone()).or_default();
+                    if !at.contains(&text) {
+                        at.push(text.clone());
+                    }
+                    key = text;
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The names on the first line, from `section` on, that starts with `start`.
+fn listed(text: &str, section: &str, start: &str) -> Vec<String> {
+    let from = text
+        .find(section)
+        .unwrap_or_else(|| panic!("{section}: {text}"));
+    let mut lines = text[from..]
+        .lines()
+        .filter_map(|line| line.strip_prefix(start));
+    let line = lines.next().unwrap_or_else(|| panic!("{start}: {text}"));
+    let names = line.split(", and by its kind").next().unwrap().split(", ");
+    names
+        .map(|name| name.split(" (").next().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn help_json_names_the_fields_of_the_output() {
+    let temp = Temp::new("json");
+    let text = help("json");
+    let top = |schema: &str| {
+        let schema = format!("boundsdb.{schema}/1: ");
+        listed(&text, &schema, &schema)
+    };
+    let init = said(&temp.0, "boundsdb init db");
+    assert_eq!(keys(&init)[""], top("init"));
+
+    let id = "000000000000000000000000000000aa";
+    let script = format!(
+        "CREATE TABLE t (a BIGINT PRIMARY KEY CHECK (a > 0), b TEXT UNIQUE); \
+         BEGIN TRANSACTION ID \"{id}\"; INSERT INTO t (a) VALUES (1); SELECT a FROM t; COMMIT; \
+         BEGIN; ROLLBACK"
+    )
+    .replace('"', "'");
+    let lines = said(&temp.0, &format!("boundsdb sql db -c \"{script}\""));
+    let mut kinds = BTreeSet::new();
+    for line in lines.lines() {
+        let (_, rest) = line.split_once(r#""kind":""#).unwrap();
+        let kind = rest.split('"').next().unwrap();
+        kinds.insert(kind);
+        let mut expected = top("sql");
+        expected.extend(listed(&text, "boundsdb.sql/1", &format!("  {kind}: ")));
+        let found = keys(line);
+        assert_eq!(found[""], expected, "{line}");
+        if kind == "rows" {
+            let columns = listed(&text, "boundsdb.sql/1", "    columns: ");
+            assert_eq!(found[".columns"], columns);
+        }
+    }
+    let all = ["begin", "commit", "rollback", "rows", "write"];
+    assert_eq!(kinds.into_iter().collect::<Vec<_>>(), all);
+
+    let compare = "boundsdb compare db --table t --baseline a --candidate a";
+    assert_eq!(keys(&said(&temp.0, compare))[""], top("compare"));
+
+    let catalog = said(&temp.0, "boundsdb catalog db");
+    for kind in [r#""kind":"primary""#, r#""kind":"unique""#] {
+        assert!(catalog.contains(kind), "{catalog}");
+    }
+    let found = keys(&catalog);
+    assert_eq!(found[""], top("catalog"));
+    for (path, start) in [
+        (".tables", "  tables: "),
+        (".tables.columns", "    columns: "),
+        (".tables.keys", "    keys: "),
+        (".tables.checks", "    checks: "),
+    ] {
+        assert_eq!(found[path], listed(&text, "boundsdb.catalog/1", start));
+    }
+
+    // A torn end of the log, so that the next open has a notice.
+    let log = temp.0.join("db").join("log-00000001");
+    let mut log = std::fs::File::options().append(true).open(log).unwrap();
+    log.write_all(b"torn").unwrap();
+    let doctor = |id: &str| {
+        let out = shell(&temp.0, &format!("boundsdb doctor db --transaction {id}"));
+        assert!(out.status.success(), "{out:?}");
+        let said = String::from_utf8(out.stdout).unwrap();
+        (keys(&said), String::from_utf8(out.stderr).unwrap())
+    };
+    let (found, notice) = doctor(id);
+    assert_eq!(keys(&notice)[""], top("notice"), "{notice}");
+    assert_eq!(found[""], top("doctor"));
+    let notices = listed(&text, "boundsdb.doctor/1", "  notices: ");
+    assert_eq!(found[".notices"], notices);
+    let transaction = listed(&text, "boundsdb.doctor/1", "  transaction: ");
+    assert_eq!(found[".transaction"], transaction);
+    let (found, _) = doctor("000000000000000000000000000000bb");
+    assert_eq!(found[".transaction"], transaction[..2]);
+
+    // Between them these errors have every field.
+    let all = top("error");
+    let mut seen = BTreeSet::new();
+    for statement in [
+        "SELECT c FROM t".to_owned(),
+        "INSERT INTO t (a) VALUES (1)".to_owned(),
+        format!("BEGIN TRANSACTION ID \"{id}\"").replace('"', "'"),
+    ] {
+        let out = shell(&temp.0, &format!("boundsdb sql db -c \"{statement}\""));
+        let said = String::from_utf8(out.stderr).unwrap();
+        let line = said.lines().last().unwrap();
+        let found = keys(line);
+        let mut names = all.iter();
+        for key in &found[""] {
+            assert!(names.any(|name| name == key), "{key} in {line}");
+            seen.insert(key.clone());
+        }
+        if let Some(span) = found.get(".span") {
+            assert_eq!(*span, listed(&text, "boundsdb.error/1", "  span: "));
+        }
+    }
+    assert_eq!(seen, all.into_iter().collect());
 }
 
 /// Every statement form that `help sql` lists, as listed, with one instance.

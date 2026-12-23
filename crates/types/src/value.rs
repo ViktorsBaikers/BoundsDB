@@ -4,12 +4,16 @@ use std::fmt;
 use crate::limits::MAX_VALUE_BYTES;
 use crate::{Error, ErrorCode, FieldId, Wide};
 
+/// The most digits of a `DECIMAL`.
 pub const MAX_DECIMAL_DIGITS: u8 = 38;
-/// Days from 1970-01-01 of 0001-01-01 and 9999-12-31.
+/// The least `DATE`, 0001-01-01, in days from 1970-01-01.
 pub const MIN_DATE: i32 = -719_162;
+/// The greatest `DATE`, 9999-12-31, in days from 1970-01-01.
 pub const MAX_DATE: i32 = 2_932_896;
 const DAY: i64 = 86_400_000_000;
+/// The least `TIMESTAMP`, in microseconds from 1970-01-01.
 pub const MIN_TIMESTAMP: i64 = MIN_DATE as i64 * DAY;
+/// The greatest `TIMESTAMP`, in microseconds from 1970-01-01.
 pub const MAX_TIMESTAMP: i64 = (MAX_DATE as i64 + 1) * DAY - 1;
 
 /// `10^digits` for at most 38 digits.
@@ -17,22 +21,39 @@ pub fn pow10(digits: u8) -> i128 {
     10i128.pow(u32::from(digits))
 }
 
+/// The type of a column or of a result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DataType {
+    /// `TRUE` or `FALSE`.
     Boolean,
+    /// A 16-bit integer.
     SmallInt,
+    /// A 32-bit integer.
     Integer,
+    /// A 64-bit integer.
     BigInt,
+    /// A 128-bit integer.
     HugeInt,
-    Decimal { precision: u8, scale: u8 },
+    /// An exact decimal number.
+    Decimal {
+        /// Digits in all, at most 38.
+        precision: u8,
+        /// Digits after the point, at most `precision`.
+        scale: u8,
+    },
+    /// UTF-8 text.
     Text,
+    /// Bytes.
     Bytes,
+    /// A day of the calendar.
     Date,
+    /// A time of day on a date, without a zone, to the microsecond.
     Timestamp,
 }
 
 impl DataType {
+    /// Whether it is one of the four integer types.
     pub fn is_integer(self) -> bool {
         matches!(
             self,
@@ -40,6 +61,7 @@ impl DataType {
         )
     }
 
+    /// Whether it is an integer type or `DECIMAL`.
     pub fn is_numeric(self) -> bool {
         self.is_integer() || matches!(self, DataType::Decimal { .. })
     }
@@ -53,6 +75,7 @@ impl DataType {
     }
 
     /// The `code, precision, scale` bytes of a stored type.
+    #[doc(hidden)]
     pub fn code(self) -> [u8; 3] {
         match self {
             DataType::Boolean => [1, 0, 0],
@@ -68,6 +91,7 @@ impl DataType {
         }
     }
 
+    #[doc(hidden)]
     pub fn from_code(code: [u8; 3]) -> Option<DataType> {
         Some(match code {
             [1, 0, 0] => DataType::Boolean,
@@ -113,17 +137,28 @@ impl fmt::Display for DataType {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum Value {
+    /// No value.
     Null,
+    /// A `BOOLEAN`.
     Boolean(bool),
+    /// A `SMALLINT`.
     SmallInt(i16),
+    /// An `INTEGER`.
     Integer(i32),
+    /// A `BIGINT`.
     BigInt(i64),
+    /// A `HUGEINT`.
     HugeInt(i128),
+    /// A `DECIMAL`: `unscaled / 10^scale`.
     Decimal {
+        /// The number without its point.
         unscaled: i128,
+        /// Digits after the point.
         scale: u8,
     },
+    /// A `TEXT`.
     Text(String),
+    /// `BYTES`.
     Bytes(Vec<u8>),
     /// Days from 1970-01-01.
     Date(i32),
@@ -132,11 +167,13 @@ pub enum Value {
 }
 
 impl Value {
+    /// Whether it is `NULL`.
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
     }
 
     /// The bytes that the value holds on the heap.
+    #[doc(hidden)]
     pub fn heap_bytes(&self) -> usize {
         match self {
             Value::Text(text) => text.len(),
@@ -167,6 +204,7 @@ impl Value {
 
     /// Whether a column of `data_type` can hold the value as it is. The length
     /// of `TEXT` and `BYTES` is checked where rows are stored.
+    #[doc(hidden)]
     pub fn fits(&self, data_type: DataType) -> bool {
         match (self, data_type) {
             (Value::Null, _) => true,
@@ -187,6 +225,7 @@ impl Value {
     }
 
     /// The unscaled number and its scale.
+    #[doc(hidden)]
     pub fn numeric(&self) -> Option<(i128, u8)> {
         Some(match *self {
             Value::SmallInt(v) => (v.into(), 0),
@@ -199,6 +238,7 @@ impl Value {
     }
 
     /// An exact number at the scale of `data_type`, checked against its range.
+    #[doc(hidden)]
     pub fn from_wide(number: Wide, data_type: DataType) -> Result<Value, Error> {
         let overflow = || outside(data_type);
         let number = number.to_i128().ok_or_else(overflow)?;
@@ -221,6 +261,7 @@ impl Value {
 
     /// Converts a number to a numeric type without loss, or keeps a value that
     /// already has the type.
+    #[doc(hidden)]
     pub fn widen(self, data_type: DataType) -> Result<Value, Error> {
         if self.fits(data_type) {
             return Ok(self);
@@ -241,6 +282,7 @@ impl Value {
     /// lose nothing. `TEXT` that cannot be read as the type without rounding is
     /// `UNSUPPORTED`, other text `TYPE_MISMATCH`, and a value outside the range
     /// `ARITHMETIC_OVERFLOW`.
+    #[doc(hidden)]
     pub fn cast(self, data_type: DataType) -> Result<Value, Error> {
         Ok(match (self, data_type) {
             (Value::Null, _) => Value::Null,
@@ -271,6 +313,7 @@ impl Value {
     }
 
     /// The stored length: a presence byte and the bytes of the value.
+    #[doc(hidden)]
     pub fn encoded_len(&self) -> usize {
         1 + match self {
             Value::Null => 0,
@@ -284,6 +327,7 @@ impl Value {
         }
     }
 
+    #[doc(hidden)]
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.push(u8::from(!self.is_null()));
         match self {
@@ -301,6 +345,7 @@ impl Value {
     }
 
     /// Reads a value of `data_type`; anything it cannot hold is `CORRUPT`.
+    #[doc(hidden)]
     pub fn decode(from: &mut Reader<'_>, data_type: DataType) -> Result<Value, Error> {
         match from.u8()? {
             0 => return Ok(Value::Null),
@@ -347,7 +392,14 @@ fn unreadable(data_type: DataType) -> Error {
 }
 
 fn rounding(data_type: DataType) -> Error {
-    let message = format!("the text has more fraction digits than {data_type} holds");
+    // TIMESTAMP has one scale, so only a number has a larger one to go to.
+    let help = match data_type {
+        DataType::Timestamp => "",
+        _ => "; a DECIMAL with a larger scale holds them",
+    };
+    let message = format!(
+        "the text has more fraction digits than {data_type} holds, and no value is rounded{help}"
+    );
     Error::new(ErrorCode::Unsupported, message)
 }
 
@@ -527,6 +579,7 @@ pub struct Column {
 }
 
 /// One row: its values beside their field IDs, in ascending field ID.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
 pub struct Row<'a> {
     pub fields: &'a [FieldId],
@@ -545,6 +598,7 @@ fn damaged(why: &str) -> Error {
 }
 
 /// A bounded reader of stored bytes. Running short is `CORRUPT`.
+#[doc(hidden)]
 pub struct Reader<'a> {
     rest: &'a [u8],
 }

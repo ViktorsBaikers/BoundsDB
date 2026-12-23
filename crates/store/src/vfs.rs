@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 pub trait Vfs: Send + Sync {
     /// The real absolute path of an existing entry.
     fn resolve(&self, path: &Path) -> io::Result<PathBuf>;
+    /// Creates one directory; fails if the name exists.
     fn create_dir(&self, path: &Path) -> io::Result<()>;
     /// Creates a file for reading and writing; fails if the name exists.
     fn create(&self, path: &Path) -> io::Result<Box<dyn VfsFile>>;
@@ -16,23 +17,32 @@ pub trait Vfs: Send + Sync {
     /// Opens an existing regular file for reading and writing. Anything else,
     /// a symbolic link included, is `InvalidData`.
     fn open(&self, path: &Path) -> io::Result<Box<dyn VfsFile>>;
+    /// Renames a file, replacing what has the new name, in one step.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Removes a file.
     fn remove(&self, path: &Path) -> io::Result<()>;
+    /// The names in a directory.
     fn list(&self, path: &Path) -> io::Result<Vec<OsString>>;
+    /// Makes the entries of a directory durable.
     fn sync_dir(&self, path: &Path) -> io::Result<()>;
 }
 
+/// One open file of a [`Vfs`].
 pub trait VfsFile: Send + Sync {
     /// Takes the exclusive lock without waiting; dropping the file releases it.
     fn try_lock(&self) -> Result<(), TryLockError>;
     /// Whether `path` still names this file, by device and inode on Unix.
     /// Elsewhere the standard library has no stable identity: always true.
     fn is_at(&self, path: &Path) -> io::Result<bool>;
+    /// The length in bytes.
     fn length(&self) -> io::Result<u64>;
     /// Fills the whole buffer or fails.
     fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<()>;
+    /// Writes all of `data` at `offset`, in bytes.
     fn write_at(&self, data: &[u8], offset: u64) -> io::Result<()>;
+    /// Makes the data and length of the file durable.
     fn sync(&self) -> io::Result<()>;
+    /// Cuts or extends the file to `length` bytes.
     fn truncate(&self, length: u64) -> io::Result<()>;
     /// Takes the mode of the file at `path`, and its owner and group as far as
     /// permitted, so that replacing it locks nobody out. The group bits are cut
@@ -40,6 +50,7 @@ pub trait VfsFile: Send + Sync {
     fn keep_owner_and_mode(&self, path: &Path) -> io::Result<()>;
 }
 
+/// The file system of the operating system.
 pub struct StdVfs;
 
 /// A file of `StdVfs`. It unlocks as it closes: a child process between fork

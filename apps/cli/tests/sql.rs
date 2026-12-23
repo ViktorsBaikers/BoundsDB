@@ -2,7 +2,15 @@ mod common;
 
 use common::Temp;
 use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::{fd::OwnedFd, unix::net::UnixStream};
 use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::{
+    io::{BufRead, BufReader},
+    net::Shutdown,
+};
 
 impl Temp {
     fn store(&self) -> String {
@@ -78,6 +86,37 @@ fn script_error_names_statement_and_row() {
             r#"{"schema":"boundsdb.sql/1","statement":1,"kind":"rows","revision":"1","uncommitted":false,"columns":[{"name":"a","type":"BIGINT"}],"rows":[]}"#
         );
     }
+}
+
+#[test]
+fn usage_names_the_argument_that_was_not_understood() {
+    for (args, named) in [
+        (&["frob"][..], Some("frob")),
+        (&["-h"], Some("-h")),
+        (&["init", "--force"], Some("--force")),
+        (&["sql", "db", "-x"], Some("-x")),
+        (&["sql", "db", "-c", "SHOW TABLES", "more"], Some("more")),
+        (&["--version", "x"], Some("x")),
+        (&["sql"], None),
+        (&["help", "a", "b"], Some("b")),
+        (
+            &["doctor", "db", "--transaction", "ID", "extra"],
+            Some("extra"),
+        ),
+    ] {
+        let out = run(args, &[]);
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(2), "{err}");
+        let start = match named {
+            Some(argument) => format!(r#""message":"`{argument}` was not understood; expected "#),
+            None => r#""message":"expected "#.to_owned(),
+        };
+        assert!(err.contains(&start), "{args:?}: {err}");
+    }
+    let out = run(&["compare", "--table", "t"], &[]);
+    let err = String::from_utf8(out.stderr).unwrap();
+    let start = r#""message":"PATH is missing before `--table`; expected "#;
+    assert!(err.contains(start), "{err}");
 }
 
 #[test]
@@ -280,6 +319,104 @@ fn refused_begin_in_terminal_runs_nothing() {
     let (errors, _) = terminal(&db, "BEGIN;\nINSERT INTO t VALUES (4);\nBEGIN;\n");
     assert_eq!(errors, codes(&[(3, "TXN_STATE"), (0, "TXN_STATE")]));
     assert_eq!(last_line(&db, "SELECT a FROM t"), read_line(1, 3, &[1, 3]));
+}
+
+/// Standard output is a socket, which can be shut even while a child that
+/// another test is starting still holds it, as a closed pipe cannot.
+#[cfg(unix)]
+#[test]
+fn an_uncommitted_row_is_labelled_and_a_lost_commit_line_names_the_commit() {
+    let temp = Temp::new("lost");
+    let db = temp.store();
+    last_line(&db, "CREATE TABLE t (a BIGINT)");
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_boundsdb"))
+        .args(["sql", &db])
+        .stdin(Stdio::piped())
+        .stdout(OwnedFd::from(theirs))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(&ours);
+    let script = b"BEGIN;\nINSERT INTO t VALUES (1);\nSELECT a FROM t;\n";
+    input.write_all(script).unwrap();
+    let mut said = String::new();
+    for _ in 0..3 {
+        assert_ne!(output.read_line(&mut said).unwrap(), 0, "{said}");
+    }
+    assert!(said.contains(r#""uncommitted":true"#), "{said}");
+    // Closed before the commit line is written.
+    ours.shutdown(Shutdown::Both).unwrap();
+    input.write_all(b"COMMIT;\n").unwrap();
+    drop(input);
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(5), "{err}");
+    for part in [
+        r#""code":"IO_ERROR""#,
+        "; the transaction committed; do not run it again\"",
+        r#""transaction":""#,
+        r#""revision":"2""#,
+    ] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
+    let stored = last_line(&db, "SELECT a FROM t");
+    assert!(stored.ends_with(r#""rows":[["1"]]}"#), "{stored}");
+}
+
+#[test]
+fn input_that_is_not_utf_8_is_refused() {
+    let temp = Temp::new("bytes");
+    let db = temp.store();
+    // A byte that starts no character, and half a character at the end.
+    for (tail, ends) in [(&b"\xff"[..], false), (b"\xc3", true)] {
+        let mut child = spawn(&["sql", &db], &[]);
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(b"SHOW TABLES;\n").unwrap();
+        input.write_all(tail).unwrap();
+        // A wrong byte is refused while the input is still open.
+        let open = (!ends).then_some(input);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "{tail:?}: still reading");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(open);
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(2), "{err}");
+        assert!(
+            err.contains(r#""message":"standard input is not UTF-8""#),
+            "{err}"
+        );
+    }
+}
+
+/// The tool itself ignores the signal of the file size limit.
+#[cfg(unix)]
+#[test]
+fn a_write_past_the_file_size_limit_is_an_io_error() {
+    let temp = Temp::new("ulimit");
+    let db = temp.store();
+    last_line(&db, "CREATE TABLE t (b TEXT)");
+    // At most 32 KiB, whatever unit this shell counts in.
+    let mut child = Command::new("sh")
+        .args(["-c", "ulimit -f 32; exec \"$0\" sql \"$1\""])
+        .args([env!("CARGO_BIN_EXE_boundsdb"), &db])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let insert = format!("INSERT INTO t VALUES ('{}');\n", "x".repeat(40_000));
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(insert.as_bytes()).unwrap();
+    drop(input);
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(5), "{:?} {err}", out.status);
+    assert!(err.contains(r#""code":"IO_ERROR""#), "{err}");
 }
 
 #[test]

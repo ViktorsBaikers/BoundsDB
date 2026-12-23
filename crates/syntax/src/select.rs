@@ -104,7 +104,7 @@ pub(crate) fn select(c: &mut Cursor<'_>) -> Result<Select, Error> {
     }
     // PostgreSQL reads `ONLY name` as the table `name`, not as `only` under an alias.
     if c.is("only") && c.name_at(1) {
-        return Err(c.unsupported("FROM ONLY"));
+        return Err(c.unsupported_words("FROM ONLY", 1, 0));
     }
     let from = c.name()?;
     if c.is(".") {
@@ -206,7 +206,7 @@ fn group_by(c: &mut Cursor<'_>) -> Result<Vec<Expr>, Error> {
 fn limit(c: &mut Cursor<'_>) -> Result<Expr, Error> {
     c.expect("limit")?;
     if c.is("all") {
-        return Err(c.unsupported("LIMIT ALL"));
+        return Err(c.unsupported_words("LIMIT ALL", 1, 0));
     }
     expression(c)
 }

@@ -61,6 +61,11 @@ fn where_of_the_tool_filters_the_totals() {
     let totals = r#""baseline":"440","candidate":"220","difference":"-220"}"#;
     assert!(line.trim_end().ends_with(totals), "{line}");
 
+    let out = run(&compare(&db, &["--baseline", "units"]));
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert_eq!((out.status.code(), out.stdout.len()), (Some(2), 0));
+    assert!(error.contains("--baseline is given twice"), "{error}");
+
     for (filter, code) in [
         ("class = 'L'; DROP TABLE usage", "SYNTAX_ERROR"),
         ("units", "TYPE_MISMATCH"),

@@ -64,10 +64,10 @@ pub use boundsdb_store::{Health, Notice, NoticeKind};
 pub use boundsdb_store::{StoreLimits, Vfs, VfsFile};
 pub use boundsdb_syntax::{Piece, Splitter};
 pub use boundsdb_types::{
-    Column, DataType, DatabaseId, Error, ErrorCode, FieldId, Revision, Span, TableId,
+    Column, ConstraintId, DataType, DatabaseId, Error, ErrorCode, FieldId, Revision, Span, TableId,
     TransactionId, Value, limits,
 };
-pub use catalog::{CatalogView, ColumnView, KeyView, TableView};
+pub use catalog::{CatalogView, CheckView, ColumnView, KeyView, TableView};
 pub use compare::{Comparison, ComparisonResult};
 pub use database::Database;
 pub use prepared::{Prepared, StatementKind};

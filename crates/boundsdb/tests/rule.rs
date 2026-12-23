@@ -227,13 +227,33 @@ fn a_refusal_at_run_time_names_its_input_and_span() {
         )
         .expect_err(text);
         assert_eq!(
-            (error.code, error.detail("input")),
-            (ErrorCode::Unsupported, Some(input)),
+            (error.code, error.detail("columns"), error.detail("input")),
+            (ErrorCode::Unsupported, Some("s"), Some(input)),
             "{text:?}: {error}"
         );
         let bad = text.trim_start();
         check_span(text, &error, text.len() - bad.len(), bad);
     }
+
+    // Each row fits the type, and only the finished sum leaves it.
+    let mut session = database.session();
+    let create = "CREATE TABLE wide (d DECIMAL(38,0))";
+    session.execute(create, &[]).unwrap();
+    let top = "9".repeat(38);
+    let insert = format!("INSERT INTO wide VALUES ({top}), ({top})");
+    session.execute(&insert, &[]).unwrap();
+    drop(session);
+    let error = compare(&database, "wide", "d", "1", None).expect_err("d");
+    assert_eq!(
+        (error.code, error.detail("input")),
+        (ErrorCode::ArithmeticOverflow, Some("baseline")),
+        "{error}"
+    );
+
+    let text = " class";
+    let error = refused(&database, "candidate", text);
+    assert_eq!(error.code, ErrorCode::TypeMismatch, "{error}");
+    check_span(text, &error, 1, "class");
 }
 
 #[test]

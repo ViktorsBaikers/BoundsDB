@@ -13,10 +13,11 @@
 //!
 //! The rule of a failed sync covers directories. So after a failed sync of the
 //! parent in `init`, the entry of PATH is saved only once PATH is made anew.
-//! DEC-017 names two cases outside the durability claim, which a model of legal
-//! outcomes must leave out: a sync of the parent by another program that failed
-//! before PATH existed for init, or between init's creation of PATH and its own
-//! sync. Entries of the ancestors of the parent are taken as durable.
+//! No later sync saves what a failed one lost, and init cannot know of a sync
+//! that another program ran. So a model of legal outcomes must leave out a sync
+//! of the parent by another program that failed before PATH existed for init,
+//! or between init's creation of PATH and its own sync. Entries of the
+//! ancestors of the parent are taken as durable.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;

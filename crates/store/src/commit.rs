@@ -43,6 +43,15 @@ fn uncertain(step: &str, error: io::Error) -> Error {
     Error::new(ErrorCode::CommitUnknown, message)
 }
 
+/// The refusal of an identity that `revision` committed.
+pub fn duplicate_transaction(id: TransactionId, revision: Revision) -> Error {
+    let message = format!("the identity {id} is committed at revision {revision}");
+    let mut error = Error::new(ErrorCode::DuplicateTransaction, message);
+    error.transaction = Some(id);
+    error.revision = Some(revision);
+    error
+}
+
 impl Store {
     pub(crate) fn writer(&self) -> MutexGuard<'_, Writer> {
         self.writer
@@ -70,10 +79,7 @@ impl Store {
             return Err(Error::new(ErrorCode::ReadOnly, message));
         }
         if let Some(&revision) = writer.identities.get(&id) {
-            let message = format!("the identity {id} is committed at revision {revision}");
-            let mut error = Error::new(ErrorCode::DuplicateTransaction, message);
-            error.revision = Some(revision);
-            return Err(error);
+            return Err(duplicate_transaction(id, revision));
         }
         let current = self.root();
         if staged.base() != current.revision() {
@@ -153,6 +159,7 @@ impl Store {
 mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     use boundsdb_catalog::{Change, Check, ColumnDef, Key, Table};
     use boundsdb_types::{
@@ -255,6 +262,41 @@ mod tests {
                 check(&disk, &store, &acked, &case);
             }
         }
+    }
+
+    #[test]
+    fn health_is_of_one_moment() {
+        let store = init(&Sim::new()).unwrap();
+        let empty = |n: u32| {
+            let id = u128::from(n).to_le_bytes();
+            let staged = Staged::new(&store.root());
+            store.commit(TransactionId(id), staged).unwrap();
+        };
+        let start = store.status().log_bytes;
+        empty(0);
+        // Commits without an operation all add the same number of bytes.
+        let frame = store.status().log_bytes - start;
+        let done = AtomicBool::new(false);
+        // Ends the readers when a commit panics too, or the scope would wait for them.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Relaxed);
+            }
+        }
+        std::thread::scope(|scope| {
+            let _stop = Stop(&done);
+            for _ in 0..256 {
+                scope.spawn(|| {
+                    while !done.load(Relaxed) {
+                        let health = store.status();
+                        let end = start + health.revision.0 * frame;
+                        assert_eq!(health.log_bytes, end, "{}", health.revision);
+                    }
+                });
+            }
+            (1..2_000).for_each(empty);
+        });
     }
 
     /// A disk state, what must be there, and whether init was reported.

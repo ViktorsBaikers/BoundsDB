@@ -57,6 +57,14 @@ fn limited(name: &'static str, max: usize, span: Span) -> Error {
     error
 }
 
+fn boolean(found: Expr, span: Span, form: &str) -> Result<Expr, Error> {
+    if found.data_type != DataType::Boolean {
+        let message = format!("{form} needs BOOLEAN, not {}", found.data_type);
+        return Err(mismatch(message, span));
+    }
+    Ok(found)
+}
+
 fn mismatch(message: String, span: Span) -> Error {
     at(ErrorCode::TypeMismatch, message, span)
 }
@@ -343,14 +351,16 @@ impl<'a> Binder<'a> {
         Ok((bound, data_type))
     }
 
-    /// An expression that must be a `BOOLEAN`.
+    /// An operand that must be a `BOOLEAN`.
     pub fn condition(&mut self, source: &ast::Expr, form: &str) -> Result<Expr, Error> {
-        let condition = self.bind(source, Some(DataType::Boolean))?;
-        if condition.data_type != DataType::Boolean {
-            let message = format!("{form} needs BOOLEAN, not {}", condition.data_type);
-            return Err(mismatch(message, source.span));
-        }
-        Ok(condition)
+        let bound = self.bind(source, Some(DataType::Boolean))?;
+        boolean(bound, source.span, form)
+    }
+
+    /// A whole clause that must be a `BOOLEAN`.
+    pub fn clause(&mut self, source: &ast::Expr, form: &str) -> Result<Expr, Error> {
+        let bound = self.expression(source, Some(DataType::Boolean))?;
+        boolean(bound, source.span, form)
     }
 
     fn column(&mut self, table: Option<&Name>, name: &Name, span: Span) -> Result<Expr, Error> {

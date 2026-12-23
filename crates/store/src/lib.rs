@@ -4,6 +4,7 @@ pub mod boot;
 mod checkpoint;
 mod commit;
 mod init;
+mod judge;
 pub mod notice;
 mod open;
 mod replay;
@@ -17,6 +18,8 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use boundsdb_types::{DatabaseId, Error, ErrorCode, Revision, TransactionId, limits};
 #[doc(hidden)]
+pub use commit::duplicate_transaction;
+#[doc(hidden)]
 pub use init::doctor_step;
 pub use notice::{Notice, NoticeKind};
 pub use root::{Root, Staged};
@@ -25,8 +28,11 @@ pub use vfs::{StdVfs, Vfs, VfsFile};
 /// Store limits that tests may lower. A higher value is cut to the limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreLimits {
+    /// Bytes of log after a checkpoint, at most `limits::MAX_LOG_SINCE_CHECKPOINT`.
     pub max_log_since_checkpoint: u64,
+    /// Bytes of memory charged, at most `limits::MAX_STORE_BYTES`.
     pub max_store_bytes: u64,
+    /// Commits, at most `limits::MAX_COMMITS`.
     pub max_commits: u64,
 }
 
@@ -53,15 +59,23 @@ impl StoreLimits {
     }
 }
 
+/// The state of an open database at one moment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Health {
+    /// The identity of the database.
     pub database: DatabaseId,
+    /// The version of the file format.
     pub format: &'static str,
+    /// The newest committed revision.
     pub revision: Revision,
+    /// The revision of the newest checkpoint; an open replays the commits after it.
     pub checkpoint_revision: Revision,
+    /// Bytes of the commit log up to the end of the newest commit.
     pub log_bytes: u64,
+    /// How many tables there are.
     pub tables: u64,
+    /// What opening found, now and earlier.
     pub notices: Vec<Notice>,
 }
 
@@ -153,11 +167,11 @@ impl Store {
     }
 
     pub fn status(&self) -> Health {
-        let (log_bytes, checkpoint_revision) = {
+        // The root is taken under the guard, so no commit comes between the two.
+        let (log_bytes, checkpoint_revision, root) = {
             let writer = self.writer();
-            (writer.log_end, writer.checkpoint_revision)
+            (writer.log_end, writer.checkpoint_revision, self.root())
         };
-        let root = self.root();
         Health {
             database: self.database_id,
             format: "1.0",

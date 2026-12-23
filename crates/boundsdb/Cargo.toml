@@ -19,4 +19,6 @@ boundsdb-store = { path = "../store" }
 boundsdb-syntax = { path = "../syntax" }
 boundsdb-txn = { path = "../txn" }
 boundsdb-types = { path = "../types" }
+
+[dev-dependencies]
 boundsdb-wal = { path = "../wal" }

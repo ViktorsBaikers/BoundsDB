@@ -1,4 +1,4 @@
-use boundsdb_types::{Error, limits};
+use boundsdb_types::{ColumnAt, Error, limits};
 
 use crate::alter::name;
 use crate::ast::{Insert, Name, Statement};
@@ -21,21 +21,25 @@ pub(crate) fn list<'a, T>(
 
 /// Names the row of a value that could not be parsed, and its column. Without a
 /// column list only the catalog knows the name, so the error takes the
-/// position, which the session replaces.
+/// position, which the session names.
 fn in_row(mut error: Error, row: u64, at: usize, table: &Name, columns: &[Name]) -> Error {
     error.row = Some(row);
-    let error = error.with("table", &table.text);
+    let mut error = error.with("table", &table.text);
     match columns.get(at) {
         Some(column) => error.with("columns", &column.text),
-        None if columns.is_empty() => error.with("position", at),
-        None => error,
+        None => {
+            if columns.is_empty() {
+                error.unnamed_column = Some(ColumnAt::Position(at));
+            }
+            error
+        }
     }
 }
 
 pub(crate) fn insert(c: &mut Cursor<'_>) -> Result<Insert, Error> {
     c.expect("insert")?;
     if c.is("or") {
-        return Err(c.unsupported("INSERT OR"));
+        return Err(c.unsupported_words("INSERT OR", 1, 0));
     }
     c.expect("into")?;
     let table = name(c)?;
@@ -121,9 +125,11 @@ pub(crate) fn commit(c: &mut Cursor<'_>) -> Result<Statement, Error> {
 
 pub(crate) fn rollback(c: &mut Cursor<'_>) -> Result<Statement, Error> {
     c.expect("rollback")?;
+    // Whether `TO` stands beside `ROLLBACK`, so that the refusal covers both.
+    let beside = usize::from(c.is("to"));
     end_of_transaction(c)?;
     if c.is("to") && c.value_at(1) {
-        return Err(c.unsupported("ROLLBACK TO"));
+        return Err(c.unsupported_words("ROLLBACK TO", beside, 0));
     }
     Ok(Statement::Rollback)
 }

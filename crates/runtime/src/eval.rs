@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use boundsdb_types::value::pow10;
 use boundsdb_types::{
-    BinaryOp, DataType, Error, ErrorCode, Expr, ExprKind, Row, UnaryOp, Value, Wide,
+    BinaryOp, ColumnAt, DataType, Error, ErrorCode, Expr, ExprKind, Row, UnaryOp, Value, Wide,
 };
 
 use crate::parameter;
@@ -54,7 +54,12 @@ pub fn eval(expression: &Expr, row: Row<'_>, params: &[Value]) -> Result<Value, 
                 None => Ok(Value::Null),
             }
         }
-        ExprKind::Cast(operand) => value(operand)?.cast(data_type),
+        ExprKind::Cast(operand) => value(operand)?.cast(data_type).map_err(|mut error| {
+            if let ExprKind::Field(field) = operand.kind {
+                error.unnamed_column = Some(ColumnAt::Field(field));
+            }
+            error
+        }),
         ExprKind::Coalesce(items) => {
             for item in items {
                 let found = value(item)?;

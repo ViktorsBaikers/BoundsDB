@@ -153,7 +153,9 @@ fn items<'a>(
             }
         }
         if plan.columns.len() > limits::MAX_SELECT_ITEMS {
-            return Err(limit_exceeded("MAX_SELECT_ITEMS", limits::MAX_SELECT_ITEMS));
+            let mut error = limit_exceeded("MAX_SELECT_ITEMS", limits::MAX_SELECT_ITEMS);
+            error.span = plan.spans.outputs.last().copied();
+            return Err(error);
         }
     }
     Ok(aliases)
@@ -216,12 +218,7 @@ pub(crate) fn bind_select(query: &Select, catalog: &Catalog) -> Result<QueryPlan
     plan.spans.aggregates = std::mem::take(&mut binder.aggregate_spans);
     binder.grouped = false;
     if let Some(source) = &query.filter {
-        let filter = binder.expression(source, Some(DataType::Boolean))?;
-        if filter.data_type != DataType::Boolean {
-            let message = format!("WHERE needs BOOLEAN, not {}", filter.data_type);
-            return Err(at(ErrorCode::TypeMismatch, message, source.span));
-        }
-        plan.filter = Some(filter);
+        plan.filter = Some(binder.clause(source, "WHERE")?);
         plan.spans.filter = Some(source.span);
     }
     let limit = query.limit.as_ref().map(|s| window(s, &mut binder));

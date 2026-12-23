@@ -411,10 +411,14 @@ fn refusal_reads_no_row() {
         (
             "ALTER TABLE IF EXISTS t RENAME TO n",
             ErrorCode::Unsupported,
-            "IF",
+            "IF EXISTS",
         ),
         ("ALTER VIEW t RENAME TO n", ErrorCode::Unsupported, "VIEW"),
-        ("DROP TABLE IF EXISTS t", ErrorCode::Unsupported, "IF"),
+        (
+            "DROP TABLE IF EXISTS t",
+            ErrorCode::Unsupported,
+            "IF EXISTS",
+        ),
         ("DROP TABLE t CASCADE", ErrorCode::Unsupported, "CASCADE"),
         ("DROP TABLE t, t", ErrorCode::Unsupported, ","),
         ("DROP VIEW t", ErrorCode::Unsupported, "VIEW"),
@@ -428,7 +432,7 @@ fn refusal_reads_no_row() {
         (
             "ALTER TABLE t DROP COLUMN IF EXISTS b",
             ErrorCode::Unsupported,
-            "IF",
+            "IF EXISTS",
         ),
         (
             "ALTER TABLE t DROP COLUMN b, DROP COLUMN c",
@@ -454,7 +458,7 @@ fn refusal_reads_no_row() {
         (
             "ALTER TABLE t RENAME COLUMN IF EXISTS b TO n",
             ErrorCode::Unsupported,
-            "IF",
+            "IF EXISTS",
         ),
         // A final `;` leaves a statement that stops short as short as before.
         ("SHOW;", ErrorCode::SyntaxError, ";"),
@@ -559,7 +563,8 @@ fn schema_changes_survive_reopen() {
         .map(|c| (c.id.to_string(), c.name.as_str()))
         .collect();
     assert_eq!(columns, [("1".into(), "a"), ("3".into(), "b")]);
-    assert_eq!(u.checks, ["(\"b\" > 0)"]);
+    let checks: Vec<&str> = u.checks.iter().map(|check| check.sql.as_str()).collect();
+    assert_eq!(checks, ["(\"b\" > 0)"]);
 
     let s = &mut database.session();
     let rows = select(s, "SELECT * FROM u ORDER BY a");

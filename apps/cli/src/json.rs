@@ -25,7 +25,12 @@ fn string(f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
             '\n' => f.write_str("\\n")?,
             '\r' => f.write_str("\\r")?,
             '\t' => f.write_str("\\t")?,
-            c if c < ' ' => write!(f, "\\u{:04x}", u32::from(c))?,
+            // Controls and the marks that reorder text would act on a terminal.
+            c if c.is_control()
+                || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+            {
+                write!(f, "\\u{:04x}", u32::from(c))?
+            }
             c => f.write_char(c)?,
         }
     }
@@ -68,6 +73,18 @@ impl fmt::Display for Json {
 #[cfg(test)]
 mod tests {
     use super::Json;
+
+    #[test]
+    fn escapes_everything_that_acts_on_a_terminal() {
+        let acting =
+            "\u{7f}\u{80}\u{9b}\u{9f}\u{61c}\u{200e}\u{200f}\u{202a}\u{202e}\u{2066}\u{2069}";
+        let written = Json::text(acting).to_string();
+        let escaped = r"\u007f\u0080\u009b\u009f\u061c\u200e\u200f\u202a\u202e\u2066\u2069";
+        assert_eq!(written, format!("\"{escaped}\""));
+        // Their neighbours are text.
+        let text = "\u{a0}\u{200d}\u{2029}\u{202f}\u{2065}\u{206a}";
+        assert_eq!(Json::text(text).to_string(), format!("\"{text}\""));
+    }
 
     #[test]
     fn escapes_text_and_nests_values() {

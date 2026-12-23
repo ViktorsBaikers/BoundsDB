@@ -22,6 +22,12 @@ limit, an open needs up to about 1.35 times as much memory. A write that drops a
 another at least once in one transaction needs up to about 3.1 times, and the open that replays
 it about 3.0 times, so leave room for more than that.";
 
+const PAGING: &str = "
+With ORDER BY, the rows that OFFSET skips are held while the query runs, so a WHERE bound on the
+sort key pages further than OFFSET.
+A statement over MAX_STATEMENT_BYTES can end a terminal session, and its open transaction with it,
+because the rest of it cannot always be skipped.";
+
 const INDEX: &str = "boundsdb help TOPIC, where TOPIC is one of:
   commands  what each command takes
   sql       the supported statements and expressions
@@ -41,6 +47,7 @@ boundsdb doctor PATH [--transaction ID]
                                     check a database, and look a transaction up
 boundsdb help [TOPIC]
 boundsdb --version
+`--table` takes the stored name, exact in case, as `boundsdb catalog` prints it.
 
 An example, which makes the database `shop` in the current directory:
   boundsdb init shop
@@ -84,6 +91,7 @@ upper or lower case.
 A name in double quotes is taken as written and may be a reserved word; write \"\" for a quote
 inside it.
 A statement may hold `--` and `/* */` comments.
+`?` is a parameter of the library's Session; the tool has no way to give it a value.
 Unquoted names fold to lower case. NULL sorts last unless NULLS FIRST. Anything else is refused.";
 
 const TYPES: &str = "BOOLEAN, SMALLINT, INTEGER, BIGINT, HUGEINT, DECIMAL(p,s) with p up to 38,
@@ -106,18 +114,58 @@ that a comment swallows does not run, so the statements after it would commit on
 could add their rows twice.
 Every open needs a little free space, also below a file-size limit. When the disk is full, free
 space or raise the limit and run the command again; nothing committed is lost.
-If an init failed, run it on a path that does not exist yet.";
+If an init failed, run it on a path that does not exist yet.
+The directory belongs to the database: put no files of your own in it, because opening removes or
+overwrites `tmp-boot`, `tmp-notices`, `tmp-frontier` and `tmp-checkpoint`, and removes each file
+named `checkpoint-` and 16 hex digits that it does not use. Copy it only while nothing has it open.
+A hard-link copy, as `cp -al` makes, is no copy: later changes reach it.";
 
-const JSON: &str = "Standard output carries one JSON object per line, with a `schema` field:
-boundsdb.init/1, boundsdb.sql/1, boundsdb.compare/1, boundsdb.catalog/1, boundsdb.doctor/1.
-Standard error carries boundsdb.error/1 and boundsdb.notice/1.
-Exact values, identities and counts are strings. NULL is null and BOOLEAN is true or false.";
+const JSON: &str = "Standard output carries one JSON object per line. Its fields, in order:
+boundsdb.init/1: schema, database, format, revision
+boundsdb.sql/1: schema, statement, kind, and by its kind
+  begin: transaction, revision, implicit
+  rows: revision, uncommitted, columns, rows
+    columns: name, type
+  write: rows
+  commit: transaction, revision, rows
+  rollback: revision
+boundsdb.compare/1: schema, table, revision, type, baseline, candidate, difference
+boundsdb.catalog/1: schema, revision, catalog_version, tables
+  tables: id, name, rows, columns, keys, checks
+    columns: id, name, type, nullable
+    keys: id, kind (primary or unique), columns
+    checks: id, sql
+boundsdb.doctor/1: schema, status (ok), database, format, revision, checkpoint_revision, log_bytes, tables, notices, transaction (only with --transaction)
+  notices: kind, slot, revision, offset, length
+  transaction: id, status (committed or not_committed), revision (only when committed)
+Standard error carries
+boundsdb.error/1: schema, code, message, action, statement, span, row, details, transaction, revision
+  span: start, end, line, column
+boundsdb.notice/1: schema, message, action, kind, slot, revision, offset, length
+An error has the fields after action only when they are known, and details holds strings under
+names such as table, columns, constraint and limit. A notice of kind TAIL_DISCARDED,
+FRONTIER_RECORD_DAMAGED or NOTICES_DAMAGED is what an open found; one of kind CHECKPOINT_FAILED
+has no field after kind.
+Exact numbers, identities and counts are strings; only statement is a number. A DECIMAL has as
+many digits after the point as its scale. BYTES is lowercase hexadecimal, two digits a byte, DATE
+is YYYY-MM-DD and TIMESTAMP is YYYY-MM-DD HH:MM:SS.ffffff. NULL is null, and BOOLEAN,
+uncommitted, implicit and nullable are true or false. In a string, `\"`, `\\` and each character
+that acts on a terminal, a control character or a mark of the writing direction, are escaped, as
+in \\n and \\u202e.";
 
 fn errors() -> String {
     let lines = ErrorCode::ALL.iter().map(|&code| {
-        let action = Error::new(code, "").action().to_owned();
+        let mut action = Error::new(code, "").action().to_owned();
+        if code == ErrorCode::LimitExceeded {
+            action.push_str(" An error about certain limits prints its own next step.");
+        }
         format!("{} (exit {}): {action}", code.as_str(), code.exit())
     });
+    let others = [
+        "exit 0: success, also the end of a terminal session in which statements were refused.",
+        "exit 130 (interrupted): look the identity up as in `boundsdb help recovery`.",
+    ];
+    let lines = lines.chain(others.map(String::from));
     lines.collect::<Vec<_>>().join("\n")
 }
 
@@ -127,6 +175,7 @@ fn limits_text() -> String {
             let mut text = String::new();
             $(let _ = writeln!(text, "{} = {}", stringify!($name), limits::$name);)*
             text.push_str(CHARGE);
+            text.push_str(PAGING);
             text
         }};
     }
@@ -168,7 +217,10 @@ pub fn run(topic: Option<&OsString>) -> Result<(), Error> {
         Some("limits") => crate::emit(limits_text()),
         _ => Err(Error::new(
             ErrorCode::InvalidArgument,
-            "unknown topic; run `boundsdb help` for the list",
+            format!(
+                "`{}` was not understood; run `boundsdb help` for the list",
+                topic.display()
+            ),
         )),
     }
 }

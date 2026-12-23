@@ -10,7 +10,7 @@ mod json;
 mod sql;
 
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -26,42 +26,74 @@ fn main() -> ExitCode {
     })
 }
 
-fn usage() -> Error {
-    let message = "expected `init PATH`, `sql PATH [-c SQL]`, `compare PATH --table T \
-                   --baseline EXPR --candidate EXPR [--where EXPR]`, `catalog PATH`, \
-                   `doctor PATH [--transaction ID]`, `help [TOPIC]` or `--version`";
+/// Refuses the arguments with the accepted forms, after `fault` when one is known.
+fn usage(fault: Option<String>) -> Error {
+    let mut message = "expected `init PATH`, `sql PATH [-c SQL]`, `compare PATH --table T \
+                       --baseline EXPR --candidate EXPR [--where EXPR]`, `catalog PATH`, \
+                       `doctor PATH [--transaction ID]`, `help [TOPIC]` or `--version`"
+        .to_string();
+    if let Some(fault) = fault {
+        message = format!("{fault}; {message}");
+    }
     Error::new(ErrorCode::InvalidArgument, message)
 }
 
+/// Refuses the argument at `unused`, the first without a use, when one is there.
+fn refuse(args: &[OsString], unused: usize) -> Error {
+    let argument = args.get(unused);
+    usage(argument.map(|argument| format!("`{}` was not understood", argument.display())))
+}
+
+/// Whether `command` takes `argument` as an option, which stands after PATH.
+fn is_option(command: &str, argument: &OsStr) -> bool {
+    let options: &[&str] = match command {
+        "sql" => &["-c"],
+        "compare" => &compare::NAMES,
+        "doctor" => &["--transaction"],
+        _ => &[],
+    };
+    options.iter().any(|option| argument == *option)
+}
+
 fn run(args: &[OsString]) -> Result<ExitCode, Error> {
-    // A leading hyphen is an unknown option, not a directory to create.
-    let is_path = |path: &OsString| !path.as_encoded_bytes().starts_with(b"-");
     let done = |()| ExitCode::SUCCESS;
-    match args {
-        [] => help::run(None).map(done),
-        [flag] if flag == "--help" || flag == "help" => help::run(None).map(done),
-        [command, topic] if command == "help" => help::run(Some(topic)).map(done),
-        [flag] if flag == "--version" => {
+    let Some((command, rest)) = args.split_first() else {
+        return help::run(None).map(done);
+    };
+    match (command.to_str(), rest) {
+        (Some("--help" | "help"), []) => help::run(None).map(done),
+        (Some("help"), [topic]) => help::run(Some(topic)).map(done),
+        (Some("help"), _) => Err(refuse(args, 2)),
+        (Some("--version"), []) => {
             emit(format_args!("boundsdb {}", env!("CARGO_PKG_VERSION"))).map(done)
         }
-        [command, path, rest @ ..] if is_path(path) => {
-            let path = Path::new(path);
-            match (command.to_str(), rest) {
-                (Some("init"), []) => init::run(path).map(done),
-                (Some("sql"), []) => sql::run(path, None),
-                (Some("sql"), [flag, script]) if flag == "-c" => {
-                    sql::run(path, Some(text(script)?))
+        (Some("--help" | "--version"), _) => Err(refuse(args, 1)),
+        (Some(name @ ("init" | "sql" | "compare" | "catalog" | "doctor")), _) => match rest {
+            // A leading hyphen is an unknown option, not a directory to create.
+            [path, rest @ ..] if !path.as_encoded_bytes().starts_with(b"-") => {
+                let path = Path::new(path);
+                match (name, rest) {
+                    ("init", []) => init::run(path).map(done),
+                    ("sql", []) => sql::run(path, None),
+                    ("sql", [flag, script]) if flag == "-c" => sql::run(path, Some(text(script)?)),
+                    ("compare", options) => compare::run(path, options).map(done),
+                    ("catalog", []) => catalog::run(path).map(done),
+                    ("doctor", []) => doctor::run(path, None).map(done),
+                    ("doctor", [flag, id]) if flag == "--transaction" => {
+                        doctor::run(path, Some(text(id)?)).map(done)
+                    }
+                    ("sql", [flag, ..]) if flag == "-c" => Err(refuse(args, 4)),
+                    ("doctor", [flag, ..]) if flag == "--transaction" => Err(refuse(args, 4)),
+                    _ => Err(refuse(args, 2)),
                 }
-                (Some("compare"), options) => compare::run(path, options).map(done),
-                (Some("catalog"), []) => catalog::run(path).map(done),
-                (Some("doctor"), []) => doctor::run(path, None).map(done),
-                (Some("doctor"), [flag, id]) if flag == "--transaction" => {
-                    doctor::run(path, Some(text(id)?)).map(done)
-                }
-                _ => Err(usage()),
             }
-        }
-        _ => Err(usage()),
+            [option, ..] if is_option(name, option) => {
+                let fault = format!("PATH is missing before `{}`", option.display());
+                Err(usage(Some(fault)))
+            }
+            _ => Err(refuse(args, 1)),
+        },
+        _ => Err(refuse(args, 0)),
     }
 }
 
@@ -133,7 +165,8 @@ fn value(value: &Value) -> Json {
 
 /// Writes one line to standard output and flushes it.
 fn emit(line: impl std::fmt::Display) -> Result<(), Error> {
-    let mut out = std::io::stdout().lock();
+    // Standard output alone would write a large result about one KiB at a time.
+    let mut out = BufWriter::with_capacity(1 << 16, std::io::stdout().lock());
     writeln!(out, "{line}")
         .and_then(|()| out.flush())
         .map_err(|error| {

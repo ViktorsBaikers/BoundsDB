@@ -304,8 +304,8 @@ fn insert_rows(from: &mut Reader<'_>) -> Result<Op, Error> {
     if count > MAX_BATCH || count == 0 || columns == 0 {
         return Err(damaged("a row or field count is out of range"));
     }
-    // A stored value costs 32 bytes or more (A4), so no commit wrote more: a NULL is one byte
-    // here, and a frame of them is refused before they are held.
+    // A stored value costs 32 bytes or more (A4), so no commit wrote more in one operation: a
+    // NULL is one byte here, and replay charges one operation before it decodes the next.
     if (count * columns) as u64 > limits::MAX_STORE_BYTES / 32 {
         return Err(damaged("more values than a store can hold"));
     }
@@ -364,20 +364,35 @@ fn op(tag: u8, from: &mut Reader<'_>) -> Result<Op, Error> {
     })
 }
 
+/// Reads exactly `count` operations that fill `body`, one at a time, so that
+/// each can be applied before the next is decoded. It ends at its first error.
+pub fn read_ops(body: &[u8], count: usize) -> impl Iterator<Item = Result<Op, Error>> {
+    let mut from = Reader::new(body);
+    let mut left = Some(count);
+    std::iter::from_fn(move || match left? {
+        0 => {
+            left = None;
+            (!from.is_empty()).then(|| Err(damaged("bytes follow the last operation")))
+        }
+        more => {
+            let found = next(&mut from);
+            left = found.is_ok().then(|| more - 1);
+            Some(found)
+        }
+    })
+}
+
+fn next(from: &mut Reader<'_>) -> Result<Op, Error> {
+    let tag = from.u8()?;
+    let mut payload = Reader::new(from.bytes(limits::MAX_TRANSACTION_BYTES)?);
+    let found = op(tag, &mut payload)?;
+    if !payload.is_empty() {
+        return Err(damaged("an operation is longer than its fields"));
+    }
+    Ok(found)
+}
+
 /// Reads exactly `count` operations that fill `body`.
 pub fn decode_ops(body: &[u8], count: usize) -> Result<Vec<Op>, Error> {
-    let mut from = Reader::new(body);
-    let mut ops = Vec::new();
-    for _ in 0..count {
-        let tag = from.u8()?;
-        let mut payload = Reader::new(from.bytes(limits::MAX_TRANSACTION_BYTES)?);
-        ops.push(op(tag, &mut payload)?);
-        if !payload.is_empty() {
-            return Err(damaged("an operation is longer than its fields"));
-        }
-    }
-    if !from.is_empty() {
-        return Err(damaged("bytes follow the last operation"));
-    }
-    Ok(ops)
+    read_ops(body, count).collect()
 }

@@ -9,7 +9,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use boundsdb::{
-    Database, Error, ErrorCode, Outcome, Revision, Session, TransactionId, Value, limits,
+    Comparison, Database, Error, ErrorCode, Outcome, Revision, Session, TransactionId, Value,
+    limits,
 };
 
 const HOLD: &str = "BOUNDSDB_LOAD_HOLD";
@@ -128,6 +129,56 @@ fn decimal(unscaled: i128, scale: u8) -> Value {
 
 fn at(error: &Error) -> (ErrorCode, Option<u64>, Option<&str>) {
     (error.code, error.row, error.detail("columns"))
+}
+
+#[test]
+fn compare_totals_the_revision_that_it_names() {
+    let temp = Temp::new("compare");
+    let database = temp.database(&["CREATE TABLE t (a BIGINT)"]);
+    let request = Comparison {
+        table: "t",
+        baseline: "a",
+        candidate: "a",
+        filter: None,
+    };
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut session = database.session();
+            for _ in 0..200 {
+                run(&mut session, "INSERT INTO t VALUES (1)");
+            }
+        });
+        while !writer.is_finished() {
+            let found = database.compare(&request).unwrap();
+            // One row of 1 for each commit after that of the table.
+            let total = match i128::from(found.revision.0 - 1) {
+                0 => Value::Null,
+                rows => Value::HugeInt(rows),
+            };
+            let totals = (found.baseline, found.candidate);
+            assert_eq!(totals, (total.clone(), total), "{}", found.revision);
+        }
+    });
+}
+
+#[test]
+fn an_insert_alone_is_uncommitted_and_takes_no_parameter() {
+    let temp = Temp::new("uncommitted");
+    let database = temp.database(&["CREATE TABLE t (a BIGINT)"]);
+    let mut s = database.session();
+    let before = database.revision();
+    let error = s.execute("INSERT INTO t VALUES (1)", &[Value::BigInt(2)]);
+    assert_eq!(error.unwrap_err().code, ErrorCode::InvalidArgument);
+    assert_eq!(database.revision(), before);
+
+    let uncommitted = |s: &mut Session<'_>| match run(s, "SELECT a FROM t") {
+        Outcome::Rows(rows) => rows.uncommitted,
+        other => panic!("{other:?}"),
+    };
+    run(&mut s, "BEGIN");
+    assert!(!uncommitted(&mut s));
+    run(&mut s, "INSERT INTO t VALUES (1)");
+    assert!(uncommitted(&mut s));
 }
 
 #[test]

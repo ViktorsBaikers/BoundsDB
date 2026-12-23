@@ -613,7 +613,7 @@ fn store_limits_at_and_past_then_checkpoint_clears_log() {
     assert_eq!(limits::MAX_LOG_SINCE_CHECKPOINT, 268_435_456);
 }
 
-/// The charge of A4 at the limit, over the store itself: SQL has no DROP COLUMN yet.
+/// The charge of A4 at the limit, over the store itself, whose root tells the charge.
 fn stored_bytes(dir: &Path) {
     // Table `t` with columns `a` and `b`, one block of two columns and one row.
     let catalog = 256 + 1 + 2 * (256 + 1);

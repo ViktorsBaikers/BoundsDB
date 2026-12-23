@@ -37,7 +37,9 @@ struct Script<'a> {
     database: &'a Database,
     session: Session<'a>,
     splitter: Splitter,
-    /// A terminal session goes on after an error.
+    /// A terminal session goes on after a refused statement. It does not where the
+    /// splitter refuses one over `MAX_STATEMENT_BYTES` whose end it has not read:
+    /// that ends the session and its open transaction.
     terminal: bool,
     /// A refused statement held `BEGIN` and no `ROLLBACK` has followed. The
     /// statements after it would otherwise commit on their own.

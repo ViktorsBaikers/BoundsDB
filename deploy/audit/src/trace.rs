@@ -112,7 +112,10 @@ pub fn traced(
 pub use linux::traced;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "a child is traced through `ptrace`, `waitpid` and `kill`"
+)]
 mod linux {
     use super::*;
     use std::ffi::{c_int, c_long, c_uint, c_void};

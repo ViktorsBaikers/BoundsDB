@@ -138,7 +138,7 @@ pub fn parse_statement(text: &str) -> Result<Parsed, Error> {
     let span = c.span_from(start);
     // A historical read may follow a table, a later clause or `BEGIN`.
     if c.follows(&["as", "of", "snapshot"]) {
-        return Err(c.unsupported("AS OF SNAPSHOT"));
+        return Err(c.unsupported_words("AS OF SNAPSHOT", 0, 2));
     }
     c.eat(";");
     if !c.at_end() {

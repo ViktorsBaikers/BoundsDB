@@ -5,7 +5,7 @@
 mod constraint;
 
 use boundsdb_catalog::Change;
-use boundsdb_store::{Root, Staged, Store};
+use boundsdb_store::{Root, Staged, Store, duplicate_transaction};
 use boundsdb_types::{Error, ErrorCode, Revision, TableId, TransactionId, Value};
 pub use constraint::RowCheck;
 
@@ -27,7 +27,8 @@ pub struct Transaction {
     failed: bool,
 }
 
-fn aborted() -> Error {
+/// What a statement of a failed transaction is answered.
+pub fn aborted() -> Error {
     let message = "an earlier statement of this transaction failed";
     Error::new(ErrorCode::TxnAborted, message)
 }
@@ -36,11 +37,7 @@ impl Transaction {
     /// Pins the newest revision. An identity that is committed already is refused.
     pub fn begin(store: &Store, id: TransactionId) -> Result<Transaction, Error> {
         if let Some(revision) = store.committed(id) {
-            let message = format!("the identity {id} is committed at revision {revision}");
-            let mut error = Error::new(ErrorCode::DuplicateTransaction, message);
-            error.transaction = Some(id);
-            error.revision = Some(revision);
-            return Err(error);
+            return Err(duplicate_transaction(id, revision));
         }
         let root = store.root();
         Ok(Transaction {

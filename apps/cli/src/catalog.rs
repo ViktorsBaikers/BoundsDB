@@ -16,8 +16,15 @@ fn table(table: &TableView) -> Json {
     let keys = table.keys.iter().map(|key| {
         let columns = key.columns.iter().map(Json::text);
         Json::Object(vec![
+            ("id", Json::text(key.id)),
             ("kind", Json::text(key.kind)),
             ("columns", Json::Array(columns.collect())),
+        ])
+    });
+    let checks = table.checks.iter().map(|check| {
+        Json::Object(vec![
+            ("id", Json::text(check.id)),
+            ("sql", Json::text(&check.sql)),
         ])
     });
     Json::Object(vec![
@@ -26,10 +33,7 @@ fn table(table: &TableView) -> Json {
         ("rows", Json::text(table.rows)),
         ("columns", Json::Array(columns.collect())),
         ("keys", Json::Array(keys.collect())),
-        (
-            "checks",
-            Json::Array(table.checks.iter().map(Json::text).collect()),
-        ),
+        ("checks", Json::Array(checks.collect())),
     ])
 }
 

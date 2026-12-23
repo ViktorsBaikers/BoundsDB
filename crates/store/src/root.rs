@@ -163,7 +163,7 @@ fn entry_charge(fields: &[FieldId], row: Row<'_>) -> u64 {
 /// The row that `begins` a block pays for the block too.
 fn admit(
     table: &Table,
-    data: &mut TableData,
+    indexes: &mut [Tree],
     (row, begins): (Row<'_>, bool),
     check: &mut dyn FnMut(Row<'_>) -> Result<(), Error>,
     used: u64,
@@ -200,7 +200,7 @@ fn admit(
     let held = block + charge(row.values.iter()) + entries.sum::<u64>();
     within(used, held, max)?;
     check(row)?;
-    for (key, index) in table.keys.iter().zip(&mut data.indexes) {
+    for (key, index) in table.keys.iter().zip(indexes) {
         let tuple = key.fields.iter().map(|&field| row.get(field).cloned());
         let tuple: Option<Vec<Value>> = tuple.collect();
         let tuple =
@@ -209,7 +209,8 @@ fn admit(
         if tuple.iter().any(Value::is_null) {
             continue;
         }
-        let priority = RandomState::new().hash_one(&tuple);
+        // Every `RandomState` has its own keys, so a constant gives a fresh number.
+        let priority = RandomState::new().hash_one(0);
         if !insert_key(index, tuple.into(), priority) {
             let why = "a key value repeats";
             return Err(violation(table, &key.fields, key.id.0, why));
@@ -380,7 +381,8 @@ impl Root {
                 values,
             };
             let used = self.bytes + bytes;
-            bytes += admit(&table, data, (row, at == 0), &mut |_| Ok(()), used, max)?.1;
+            let indexes = &mut data.indexes;
+            bytes += admit(&table, indexes, (row, at == 0), &mut |_| Ok(()), used, max)?.1;
         }
         if source == Source::Log {
             data.next_row_id = end;
@@ -477,7 +479,9 @@ impl Staged {
         let table = self.root.catalog.table(id);
         let table = table.ok_or_else(|| unknown(id))?.clone();
         let old = self.root.tables.get(&id).ok_or_else(|| unknown(id))?;
-        let mut data = TableData::clone(old);
+        // The counters and indexes are worked on apart, so that a refusal leaves
+        // the table alone and no statement copies the block list to try.
+        let (mut indexes, first_row_id) = (old.indexes.clone(), old.next_row_id);
         let fields: Vec<FieldId> = table.columns.iter().map(|c| c.id).collect();
         let types: Vec<DataType> = table.columns.iter().map(|c| c.data_type).collect();
         let empty = |first_row_id| RowBlock {
@@ -492,7 +496,7 @@ impl Staged {
             Arc::new(block)
         };
         let mut blocks = Vec::new();
-        let mut block = empty(data.next_row_id);
+        let mut block = empty(first_row_id);
         let (mut body, mut bytes, mut count) = (self.body, 0, 0);
         for values in rows {
             let number = count + 1;
@@ -516,7 +520,8 @@ impl Staged {
             let used = self.root.bytes + bytes;
             let max = self.root.max_bytes();
             let row = (row, block.values.is_empty());
-            let (size, held) = admit(&table, &mut data, row, check, used, max).map_err(at_row)?;
+            let (size, held) =
+                admit(&table, &mut indexes, row, check, used, max).map_err(at_row)?;
             bytes += held;
             body += size as usize;
             body_limit(body).map_err(at_row)?;
@@ -530,13 +535,17 @@ impl Staged {
         if !block.values.is_empty() {
             blocks.push(finished(block));
         }
+        // The first statement copies what the pinned root shares; a later one
+        // extends the list of the staged root in place.
+        let data = self.root.tables.get_mut(&id).ok_or_else(|| unknown(id))?;
+        let data = Arc::make_mut(data);
         data.blocks.extend(blocks.iter().cloned());
+        data.indexes = indexes;
         data.rows += count;
         data.next_row_id += count;
         data.last_row_id = data.next_row_id - 1;
         data.bytes += bytes;
         self.root.bytes += bytes;
-        self.root.tables.insert(id, Arc::new(data));
         self.body = body;
         let inserted = blocks
             .into_iter()
@@ -575,8 +584,8 @@ mod tests {
         assert!(insert_key(&mut old.clone(), key(1), 0));
     }
 
-    #[test]
-    fn a_row_past_the_operation_limit_is_named() {
+    /// A staged root with a table `t` of one column with these keys.
+    fn one_column(keys: Vec<boundsdb_catalog::Key>) -> Staged {
         let mut staged = Staged::new(&Root::default());
         let table = Table {
             id: TableId(1),
@@ -588,7 +597,7 @@ mod tests {
                 data_type: DataType::BigInt,
                 nullable: true,
             }],
-            keys: Vec::new(),
+            keys,
             checks: Vec::new(),
         };
         let create = Change::CreateTable {
@@ -596,6 +605,42 @@ mod tests {
             next_row_id: 1,
         };
         staged.change(create).unwrap();
+        staged
+    }
+
+    #[test]
+    fn a_later_statement_extends_the_table_in_place() {
+        let unique = boundsdb_catalog::Key {
+            id: boundsdb_types::ConstraintId(2),
+            primary: false,
+            fields: vec![FieldId(1)],
+        };
+        let mut staged = one_column(vec![unique]);
+        let insert = |staged: &mut Staged, keys: &[i64]| {
+            let mut rows = keys.iter().map(|&k| Ok(vec![Value::BigInt(k)]));
+            staged.insert(TableId(1), &mut rows, &mut |_| Ok(()))
+        };
+        let address = |staged: &Staged| Arc::as_ptr(&staged.root.tables[&TableId(1)]);
+        let held = |staged: &Staged| {
+            let data = &staged.root.tables[&TableId(1)];
+            let counters = (data.rows, data.next_row_id, data.last_row_id, data.bytes);
+            let staged = (staged.root.bytes, staged.body, staged.ops.len());
+            (data.blocks.len(), counters, staged)
+        };
+        insert(&mut staged, &[1]).unwrap();
+        let first = address(&staged);
+        insert(&mut staged, &[2]).unwrap();
+        assert_eq!(address(&staged), first);
+        let before = held(&staged);
+        // The first of the refused rows had passed its key already.
+        assert!(insert(&mut staged, &[3, 2]).is_err());
+        assert_eq!((address(&staged), held(&staged)), (first, before));
+        insert(&mut staged, &[3]).unwrap();
+    }
+
+    #[test]
+    fn a_row_past_the_operation_limit_is_named() {
+        let mut staged = one_column(Vec::new());
         let drop = Op::Change(Change::DropTable(TableId(2)));
         staged.ops.resize(limits::MAX_OPS, drop);
         let mut rows = [Ok(vec![Value::Null])].into_iter();

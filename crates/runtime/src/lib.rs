@@ -10,11 +10,35 @@ use std::collections::BinaryHeap;
 
 use boundsdb_binder::QueryPlan;
 use boundsdb_types::{
-    Error, ErrorCode, Expr, ExprKind, FieldId, Row, Span, Value, limit_exceeded, limits,
+    ColumnAt, Error, ErrorCode, Expr, ExprKind, FieldId, Row, Span, Value, limit_exceeded, limits,
 };
 pub use eval::eval;
 
 use sort::Sorted;
+
+/// The clause of a query whose expression failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clause {
+    Filter,
+    /// The aggregate at this place of the plan.
+    Aggregate(usize),
+}
+
+/// An error of a run, with its clause when it is one of these.
+#[derive(Debug)]
+pub struct Failure {
+    pub clause: Option<Clause>,
+    pub error: Error,
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Failure {
+        Failure {
+            clause: None,
+            error,
+        }
+    }
+}
 
 /// Gives an error of a run the place of the clause that it came from.
 fn spanned<T>(result: Result<T, Error>, span: Option<&Span>) -> Result<T, Error> {
@@ -122,6 +146,15 @@ pub fn run<'a>(
     rows: impl Iterator<Item = Row<'a>>,
     params: &[Value],
 ) -> Result<Vec<Vec<Value>>, Error> {
+    run_by_clause(plan, rows, params).map_err(|failure| failure.error)
+}
+
+/// `run`, naming the clause of a failure.
+pub fn run_by_clause<'a>(
+    plan: &QueryPlan,
+    rows: impl Iterator<Item = Row<'a>>,
+    params: &[Value],
+) -> Result<Vec<Vec<Value>>, Failure> {
     check_parameters(plan, params)?;
     let spans = &plan.spans;
     let limit = plan.limit.as_ref();
@@ -138,7 +171,10 @@ pub fn run<'a>(
         };
         match spanned(eval(filter, row, params), spans.filter.as_ref()) {
             Ok(value) => (value == Value::Boolean(true)).then_some(Ok(row)),
-            Err(error) => Some(Err(error)),
+            Err(error) => Some(Err(Failure {
+                clause: Some(Clause::Filter),
+                error,
+            })),
         }
     });
     let mut bytes = 0;
@@ -154,7 +190,17 @@ pub fn run<'a>(
             values,
         })
     });
-    select(plan, rows, params, window, bytes)
+    select(plan, rows, params, window, bytes).map_err(|mut failure| {
+        // A field of a group row is a grouping key, which may be a column.
+        if let Some(ColumnAt::Field(key)) = failure.error.unnamed_column {
+            let key = plan.group_by.get(key.0 as usize - 1);
+            failure.error.unnamed_column = key.and_then(|key| match key.kind {
+                ExprKind::Field(field) => Some(ColumnAt::Field(field)),
+                _ => None,
+            });
+        }
+        failure
+    })
 }
 
 /// Orders the rows, takes the window of them and evaluates the outputs of the
@@ -162,11 +208,11 @@ pub fn run<'a>(
 /// sort keys is met whatever the window.
 fn select<'a>(
     plan: &QueryPlan,
-    rows: impl Iterator<Item = Result<Row<'a>, Error>>,
+    rows: impl Iterator<Item = Result<Row<'a>, Failure>>,
     params: &[Value],
     (offset, limit): (usize, usize),
     mut bytes: usize,
-) -> Result<Vec<Vec<Value>>, Error> {
+) -> Result<Vec<Vec<Value>>, Failure> {
     let spans = &plan.spans;
     let output = |row, bytes: &mut usize| {
         hold(bytes, size_of::<Vec<Value>>())?;

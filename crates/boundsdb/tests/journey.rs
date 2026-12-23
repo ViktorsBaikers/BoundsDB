@@ -191,7 +191,8 @@ fn damaged_log_is_refused() {
     }
     fs::write(&log, bytes).unwrap();
     let catalog = Database::open(&path).unwrap().catalog();
-    assert_eq!(catalog.tables[1].checks, ["(\"a\" > 0)"]);
+    assert_eq!(catalog.tables[1].checks.len(), 1);
+    assert_eq!(catalog.tables[1].checks[0].sql, "(\"a\" > 0)");
 }
 
 const PRICES: &str = "CREATE TABLE prices (price BIGINT)";

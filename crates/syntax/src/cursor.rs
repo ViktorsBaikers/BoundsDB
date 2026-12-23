@@ -375,6 +375,16 @@ impl<'a> Cursor<'a> {
         self.here(ErrorCode::Unsupported, format!("{what} is not supported"))
     }
 
+    /// `unsupported` over the words that the message names, from `before`
+    /// tokens back to `ahead` tokens on.
+    pub fn unsupported_words(&self, what: &str, before: usize, ahead: usize) -> Error {
+        let start = self.lexed.tokens[self.at - before].start;
+        let end = self.lexed.tokens[self.index(ahead)].end;
+        let mut error = self.unsupported(what);
+        error.span = Some(self.lexed.span(start, end));
+        error
+    }
+
     pub fn limit(&self, name: &'static str, max: usize) -> Error {
         let mut error = limit_exceeded(name, max);
         error.span = Some(self.span());
@@ -400,7 +410,8 @@ impl<'a> Cursor<'a> {
     }
 
     pub fn name(&mut self) -> Result<Name, Error> {
-        // A reserved word here is a mistake, also one that `LATER` holds (DEC-018).
+        // A reserved word here is a mistake, also one that `LATER` holds: no reader
+        // of SQL takes it as a name, so the text is mistyped.
         if self.at_reserved() {
             return Err(self.mistake("expected a name"));
         }

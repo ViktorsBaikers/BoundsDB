@@ -300,4 +300,53 @@ mod tests {
         }
         Catalog::default().apply(&create(vec![sound])).unwrap();
     }
+
+    #[test]
+    fn a_table_takes_1024_columns_64_keys_and_64_checks() {
+        let apply = |columns: u32, keys: u32, checks: u32| {
+            let columns: Vec<ColumnDef> = (1..=columns)
+                .map(|id| ColumnDef {
+                    id: FieldId(id),
+                    name: format!("c{id}"),
+                    data_type: DataType::BigInt,
+                    nullable: true,
+                })
+                .collect();
+            let next = columns.len() as u32 + 1;
+            let yes = ExprKind::Literal(Value::Boolean(true));
+            let table = Table {
+                id: TableId(1),
+                name: "t".into(),
+                next_field_id: next,
+                columns,
+                keys: (1..=keys)
+                    .map(|id| crate::Key {
+                        id: ConstraintId(next + id),
+                        primary: false,
+                        fields: vec![FieldId(id)],
+                    })
+                    .collect(),
+                checks: (1..=checks)
+                    .map(|id| Check {
+                        id: ConstraintId(next + keys + id),
+                        expr: Expr::new(DataType::Boolean, yes.clone()),
+                    })
+                    .collect(),
+            };
+            let create = Change::CreateTable {
+                table,
+                next_row_id: 1,
+            };
+            let applied = Catalog::default().apply(&create);
+            applied.map_err(|error| error.detail("limit").map(str::to_owned))
+        };
+        assert_eq!(apply(1024, 64, 64), Ok(()));
+        for (refused, limit) in [
+            (apply(1025, 0, 0), "MAX_COLUMNS"),
+            (apply(65, 65, 0), "MAX_KEYS"),
+            (apply(1, 0, 65), "MAX_CHECKS"),
+        ] {
+            assert_eq!(refused, Err(Some(limit.to_owned())));
+        }
+    }
 }

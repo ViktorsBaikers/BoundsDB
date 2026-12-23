@@ -9,3 +9,12 @@ publish = false
 
 [lints.rust]
 unsafe_code = "deny"
+
+# The table of the root workspace, which this one cannot inherit.
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+allow_attributes_without_reason = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+result_large_err = "allow"

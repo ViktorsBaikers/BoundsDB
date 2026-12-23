@@ -202,7 +202,7 @@ pub(crate) fn create_table(c: &mut Cursor<'_>) -> Result<CreateTable, Error> {
         return Err(c.unsupported("this CREATE form"));
     }
     if c.is("if") && c.next_is("not") {
-        return Err(c.unsupported("IF NOT EXISTS"));
+        return Err(c.unsupported_words("IF NOT EXISTS", 0, 2));
     }
     let mut table = CreateTable {
         name: name(c)?,

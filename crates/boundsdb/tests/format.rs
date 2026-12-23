@@ -234,7 +234,7 @@ fn facts(database: &Database) -> Vec<String> {
             table.rows,
             list(columns),
             list(keys),
-            list(table.checks.iter().map(|check| quoted(check))),
+            list(table.checks.iter().map(|check| quoted(&check.sql))),
         ));
         let sql = format!("SELECT * FROM {}", table.name);
         let Ok(Outcome::Rows(rows)) = session.execute(&sql, &[]) else {
@@ -521,6 +521,7 @@ fn valid_digest_with_hostile_content_is_corrupt() {
     let table = checked_table(&[1, 1, 0, 0, 1, 1]);
     let body = [table.clone(), rows(1, 1, &[1, 1])].concat();
     assert_eq!(open_files(&one_frame(2, &body)).unwrap().revision().0, 1);
+    refused(&one_frame(1, &body), "bytes follow the last operation");
 
     // NULLs of one byte each that would be held as 32 bytes each.
     let many = vec![0; 513 * 65_536];
@@ -1518,7 +1519,11 @@ fn checkpoint_keeps_schema_history() {
         before.tables[1]
             .checks
             .iter()
-            .map(|check| { check.replace("\"note\"", "\"old\"") })
+            .map(|check| {
+                let mut check = check.clone();
+                check.sql = check.sql.replace("\"note\"", "\"old\"");
+                check
+            })
             .collect::<Vec<_>>()
     );
     let mut s = database.session();

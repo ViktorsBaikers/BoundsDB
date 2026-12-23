@@ -73,6 +73,51 @@ impl Drop for Store {
     }
 }
 
+#[test]
+fn refusals_name_their_column_item_and_constraint() {
+    let store = Store::new(
+        "named",
+        &[
+            "CREATE TABLE t (i BIGINT UNIQUE, s TEXT CHECK (s <> ''))",
+            "INSERT INTO t VALUES (1, 'x')",
+        ],
+    );
+    for (sql, column) in [
+        ("SELECT CAST(s AS DATE) FROM t", Some("s")),
+        ("SELECT i FROM t WHERE CAST(s AS DATE) IS NULL", Some("s")),
+        ("SELECT COUNT(CAST(s AS DATE)) FROM t", Some("s")),
+        // The second grouping key, not the second column of a group row.
+        ("SELECT CAST(s AS DATE) FROM t GROUP BY i, s", Some("s")),
+        // A grouping key that is an expression is no column.
+        (
+            "SELECT CAST(COALESCE(s, 'a') AS DATE) FROM t GROUP BY i, COALESCE(s, 'a')",
+            None,
+        ),
+        ("SELECT CAST(MIN(s) AS DATE) FROM t GROUP BY i", None),
+        ("SELECT CAST('x' AS DATE) FROM t", None),
+    ] {
+        let error = store.try_run(sql, &[]).expect_err(sql);
+        let found = (error.code, error.detail("columns"));
+        assert_eq!(found, (ErrorCode::TypeMismatch, column), "{sql}");
+    }
+
+    let extra = store.try_run("SELECT i FROM t", &[Value::BigInt(1)]);
+    assert_eq!(extra.unwrap_err().code, ErrorCode::InvalidArgument);
+
+    let many = vec!["i"; limits::MAX_SELECT_ITEMS - 1].join(",");
+    let sql = format!("SELECT {many}, * FROM t");
+    let item = (ErrorCode::LimitExceeded, "*".into());
+    assert_eq!(store.refused(&sql, &[]), item);
+
+    let database = store.database.as_ref().unwrap();
+    let table = database.catalog().tables.remove(0);
+    for (values, id) in [("1, 'y'", table.keys[0].id), ("2, ''", table.checks[0].id)] {
+        let sql = format!("INSERT INTO t VALUES ({values})");
+        let error = store.try_run(&sql, &[]).expect_err(&sql);
+        assert_eq!(error.detail("constraint"), Some(&*id.to_string()), "{sql}");
+    }
+}
+
 const CANDIDATE: &str = "CASE class WHEN 'L' THEN 1 WHEN 'M' THEN 2 ELSE 6 END * units";
 
 fn sample(name: &str) -> Store {
@@ -484,8 +529,8 @@ fn later_forms_are_refused_with_span() {
         ],
     );
     for (sql, covered) in [
-        ("INSERT OR REPLACE INTO t (i) VALUES (1)", "OR"),
-        ("INSERT OR IGNORE INTO t (i) VALUES (1)", "OR"),
+        ("INSERT OR REPLACE INTO t (i) VALUES (1)", "INSERT OR"),
+        ("INSERT OR IGNORE INTO t (i) VALUES (1)", "INSERT OR"),
         (
             "INSERT INTO t AS a (i) VALUES (1) ON CONFLICT DO NOTHING",
             "AS",
@@ -499,13 +544,19 @@ fn later_forms_are_refused_with_span() {
         ("INSERT INTO t (i) VALUES (1) UNION ALL VALUES (2)", "UNION"),
         ("INSERT INTO t VALUES (DEFAULT, 'x', NULL)", "DEFAULT"),
         ("INSERT INTO t (i, s) VALUES (1, DEFAULT)", "DEFAULT"),
-        ("SELECT i FROM t AS OF SNAPSHOT 3", "AS"),
-        ("SELECT i FROM t a AS OF SNAPSHOT 3", "AS"),
-        ("SELECT i FROM t WHERE i = 1 AS OF SNAPSHOT 3", "AS"),
-        ("SELECT i FROM t ORDER BY i AS OF SNAPSHOT 3", "AS"),
-        ("EXPLAIN SELECT i FROM t AS OF SNAPSHOT 3", "AS"),
-        ("BEGIN AS OF SNAPSHOT 3", "AS"),
-        ("BEGIN TRANSACTION AS OF SNAPSHOT 3", "AS"),
+        ("SELECT i FROM t AS OF SNAPSHOT 3", "AS OF SNAPSHOT"),
+        ("SELECT i FROM t a AS OF SNAPSHOT 3", "AS OF SNAPSHOT"),
+        (
+            "SELECT i FROM t WHERE i = 1 AS OF SNAPSHOT 3",
+            "AS OF SNAPSHOT",
+        ),
+        (
+            "SELECT i FROM t ORDER BY i AS OF SNAPSHOT 3",
+            "AS OF SNAPSHOT",
+        ),
+        ("EXPLAIN SELECT i FROM t AS OF SNAPSHOT 3", "AS OF SNAPSHOT"),
+        ("BEGIN AS OF SNAPSHOT 3", "AS OF SNAPSHOT"),
+        ("BEGIN TRANSACTION AS OF SNAPSHOT 3", "AS OF SNAPSHOT"),
         ("CREATE TABLE u (i BIGINT, INDEX (i))", "INDEX"),
         ("CREATE TABLE u (i BIGINT, KEY (i))", "KEY"),
         (
@@ -593,7 +644,7 @@ fn later_forms_are_refused_with_span() {
         ("SELECT i FROM t WHERE (i, s) = (1, 'a')", ","),
         ("SELECT i FROM generate_series(1, 2)", "("),
         ("SELECT i FROM t OFFSET 1 LIMIT 1", "LIMIT"),
-        ("SELECT i FROM t LIMIT ALL", "ALL"),
+        ("SELECT i FROM t LIMIT ALL", "LIMIT ALL"),
         ("SELECT i FROM t GROUP BY ALL", "ALL"),
         ("SELECT SUM(ALL i) FROM t", "ALL"),
         ("SELECT SUM(i ORDER BY i) FROM t", "ORDER"),
@@ -602,13 +653,16 @@ fn later_forms_are_refused_with_span() {
         ("SELECT i IS NULL = TRUE FROM t", "="),
         ("SELECT i IS NULL IS NULL FROM t", "IS"),
         ("SELECT i = NOT TRUE FROM t", "NOT"),
-        ("SELECT i BETWEEN SYMMETRIC 1 AND 2 FROM t", "SYMMETRIC"),
+        (
+            "SELECT i BETWEEN SYMMETRIC 1 AND 2 FROM t",
+            "BETWEEN SYMMETRIC",
+        ),
         ("SELECT i = ALL (SELECT i FROM t) FROM t", "ALL"),
         ("SELECT t.* FROM t", "*"),
         ("SELECT COUNT(t.*) FROM t", "*"),
         ("SELECT i FROM t ORDER BY t.*", "*"),
         ("SELECT main.t.* FROM t", "*"),
-        ("SELECT i FROM ONLY t", "ONLY"),
+        ("SELECT i FROM ONLY t", "FROM ONLY"),
         ("SELECT i FROM t SEMI JOIN only ON i = user", "SEMI"),
         ("SELECT i FROM t x ANTI JOIN only ON i = user", "ANTI"),
         (
@@ -660,7 +714,11 @@ fn later_forms_are_refused_with_span() {
         ("BEGIN READ ONLY", "READ"),
         ("BEGIN NOT DEFERRABLE", "NOT"),
         ("COMMIT AND CHAIN", "AND"),
-        ("ROLLBACK TO a", "TO"),
+        ("ROLLBACK TO a", "ROLLBACK TO"),
+        // `WORK` is no part of the statement; a word before `TO` leaves it alone.
+        ("ROLLBACK WORK TO a", "WORK"),
+        ("ROLLBACK TRANSACTION TO a", "TO"),
+        ("CREATE TABLE IF NOT EXISTS u (i BIGINT)", "IF NOT EXISTS"),
         ("DESCRIBE SELECT i FROM t", "SELECT"),
         ("CREATE TABLE u AS SELECT i FROM t", "AS"),
         ("CREATE TABLE u (LIKE t)", "LIKE"),

@@ -13,7 +13,6 @@ dependencies = [
  "boundsdb-syntax",
  "boundsdb-txn",
  "boundsdb-types",
- "boundsdb-wal",
 ]
 
 [[package]]

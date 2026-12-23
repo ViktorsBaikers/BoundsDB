@@ -53,7 +53,7 @@ pub fn encode(frame: &Frame, previous: Digest) -> Result<(Vec<u8>, Digest), Erro
     Ok(frame::seal_frame(&header, &body))
 }
 
-/// A whole frame that verifies, its header and its digest.
+/// A whole frame that verifies, its header and its digest. Only tests call it.
 pub fn decode(bytes: &[u8]) -> Result<(Frame, FrameHeader, Digest), Error> {
     let (header, body, digest) = frame::open_frame(bytes)
         .ok_or_else(|| Error::new(ErrorCode::Corrupt, "a frame does not verify"))?;

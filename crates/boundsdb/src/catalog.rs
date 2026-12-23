@@ -1,5 +1,7 @@
 use boundsdb_store::Root;
-use boundsdb_types::{Column, DataType, Error, ErrorCode, FieldId, Revision, TableId, Value};
+use boundsdb_types::{
+    Column, ConstraintId, DataType, Error, ErrorCode, FieldId, Revision, TableId, Value,
+};
 
 use crate::Database;
 
@@ -29,8 +31,8 @@ pub struct TableView {
     pub columns: Vec<ColumnView>,
     /// Primary and unique keys.
     pub keys: Vec<KeyView>,
-    /// Each CHECK as SQL text with quoted names.
-    pub checks: Vec<String>,
+    /// The CHECK constraints.
+    pub checks: Vec<CheckView>,
 }
 
 /// One column.
@@ -51,10 +53,22 @@ pub struct ColumnView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct KeyView {
+    /// What a refusal names in its `constraint` detail; never used again.
+    pub id: ConstraintId,
     /// `primary` or `unique`.
     pub kind: &'static str,
     /// Column names in declared order.
     pub columns: Vec<String>,
+}
+
+/// One CHECK constraint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CheckView {
+    /// What a refusal names in its `constraint` detail; never used again.
+    pub id: ConstraintId,
+    /// The rule as SQL text with quoted names.
+    pub sql: String,
 }
 
 fn view(root: &Root) -> CatalogView {
@@ -71,13 +85,14 @@ fn view(root: &Root) -> CatalogView {
             nullable: column.nullable,
         });
         let keys = table.keys.iter().map(|key| KeyView {
+            id: key.id,
             kind: if key.primary { "primary" } else { "unique" },
             columns: key.fields.iter().map(|&field| name(field)).collect(),
         });
         let checks = table.checks.iter().map(|check| {
-            let mut text = String::new();
-            check.expr.render(&mut text, &name);
-            text
+            let mut sql = String::new();
+            check.expr.render(&mut sql, &name);
+            CheckView { id: check.id, sql }
         });
         TableView {
             id: table.id,

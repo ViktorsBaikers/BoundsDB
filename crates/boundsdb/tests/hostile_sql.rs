@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use boundsdb::limits::{
     MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_IDENTIFIER_BYTES, MAX_STATEMENT_BYTES, MAX_TOKENS,
 };
-use boundsdb::{Comparison, Database, Error, ErrorCode};
+use boundsdb::{Comparison, Database, Error, ErrorCode, Value};
 
 const SEED: u64 = 0x5eed_0008;
 const INPUTS: [&str; 3] = ["baseline", "candidate", "filter"];
@@ -362,12 +362,65 @@ fn run() {
     assert_eq!(run.counts.len(), 5);
 }
 
-/// `MAX_PARAMETERS` is not here: no text gets past its first `?` yet, so the
-/// cursor tests it.
 #[test]
 fn generated_text_beyond_limits_returns_limit_exceeded() {
     let thread = std::thread::Builder::new().stack_size(2 * 1024 * 1024);
     thread.spawn(run).unwrap().join().unwrap();
+}
+
+#[test]
+fn parameters_stop_at_their_limit() {
+    let temp = Temp::new("parameters");
+    let database = Database::init(&temp.0.join("db")).unwrap();
+    let mut session = database.session();
+    let create = "CREATE TABLE usage (units BIGINT)";
+    session.execute(create, &[]).unwrap();
+    // Items of 64 each, so that no expression is near a limit of its own.
+    let statement = |parameters: usize| {
+        let items: Vec<String> = (0..parameters)
+            .step_by(64)
+            .map(|at| vec!["?"; 64.min(parameters - at)].join(","))
+            .map(|marks| format!("COALESCE({marks}, 1)"))
+            .collect();
+        format!("SELECT {} FROM usage", items.join(","))
+    };
+    let max = boundsdb::limits::MAX_PARAMETERS;
+    let params = vec![Value::HugeInt(1); max];
+    session.execute(&statement(max), &params).unwrap();
+    let error = session.execute(&statement(max + 1), &params).unwrap_err();
+    assert_eq!(
+        (error.code, error.detail("limit")),
+        (ErrorCode::LimitExceeded, Some("MAX_PARAMETERS"))
+    );
+}
+
+#[test]
+fn create_table_takes_64_keys_and_checks_and_1024_columns() {
+    let temp = Temp::new("table");
+    let database = Database::init(&temp.0.join("db")).unwrap();
+    for (number, (column, max, limit)) in [
+        ("c# BIGINT UNIQUE", 64, "MAX_KEYS"),
+        ("c# BIGINT CHECK (c# > 0)", 64, "MAX_CHECKS"),
+        ("c# BIGINT", 1024, "MAX_COLUMNS"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let create = |columns: usize| {
+            let columns: Vec<String> = (0..columns)
+                .map(|i| column.replace('#', &i.to_string()))
+                .collect();
+            let sql = format!("CREATE TABLE t{number} ({})", columns.join(", "));
+            (database.session().execute(&sql, &[]), sql.len())
+        };
+        let (refused, length) = create(max + 1);
+        let error = refused.unwrap_err();
+        assert_eq!(error.detail("limit"), Some(limit), "{error}");
+        // The text is refused where it passes the limit, before the catalog is asked.
+        let at = error.span.map(|span| span.start as usize);
+        assert!(at.is_some_and(|at| at + 40 > length), "{limit}: {at:?}");
+        create(max).0.unwrap();
+    }
 }
 
 /// Each form that the parser, the binder, the evaluator and the codec walk by

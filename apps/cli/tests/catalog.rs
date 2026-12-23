@@ -43,9 +43,9 @@ fn catalog_shows_tables_after_rename_drop_and_reopen() {
         r#"{"id":"1","name":"class","type":"TEXT","nullable":false},"#,
         r#"{"id":"2","name":"Total\"s","type":"BIGINT","nullable":false},"#,
         r#"{"id":"4","name":"region","type":"TEXT","nullable":true}],"#,
-        r#""keys":[{"kind":"primary","columns":["class"]},"#,
-        r#"{"kind":"unique","columns":["region","class"]}],"#,
-        r#""checks":["(\"Total\"\"s\" > 0)"]}"#,
+        r#""keys":[{"id":"2","kind":"primary","columns":["class"]},"#,
+        r#"{"id":"3","kind":"unique","columns":["region","class"]}],"#,
+        r#""checks":[{"id":"4","sql":"(\"Total\"\"s\" > 0)"}]}"#,
     );
     assert_eq!(
         lines(&["catalog", db]),

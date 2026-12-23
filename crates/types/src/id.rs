@@ -5,9 +5,13 @@ use std::str::FromStr;
 use crate::{Error, ErrorCode};
 
 macro_rules! wide_id {
-    ($($name:ident),*) => {$(
+    ($($(#[$doc:meta])* $name:ident),*) => {$(
+        $(#[$doc])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(pub [u8; 16]);
+        pub struct $name(
+            /// The 16 bytes, shown as 32 hex digits.
+            pub [u8; 16],
+        );
 
         impl $name {
             /// Unique, not secret: it grants no authority.
@@ -41,9 +45,13 @@ macro_rules! wide_id {
 }
 
 macro_rules! number_id {
-    ($($name:ident($int:ty)),*) => {$(
+    ($($(#[$doc:meta])* $name:ident($int:ty)),*) => {$(
+        $(#[$doc])*
         #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(pub $int);
+        pub struct $name(
+            /// The number.
+            pub $int,
+        );
 
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -53,11 +61,21 @@ macro_rules! number_id {
     )*};
 }
 
-wide_id!(DatabaseId, TransactionId);
+wide_id!(
+    /// The identity of a database, set by init.
+    DatabaseId,
+    /// The identity of a transaction, under which its outcome can be looked up.
+    TransactionId
+);
 number_id!(
+    /// The number of commits that a state of the database has behind it.
     Revision(u64),
+    /// The identity of a table, which a rename keeps.
     TableId(u32),
+    /// The identity of a column, which a rename keeps.
     FieldId(u32),
+    /// The identity of a key or CHECK.
     ConstraintId(u32),
+    /// The identity of a row.
     RowId(u64)
 );

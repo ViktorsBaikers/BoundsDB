@@ -5,7 +5,7 @@ use boundsdb_binder::{Aggregate, QueryPlan};
 use boundsdb_types::value::pow10;
 use boundsdb_types::{AggregateFunction, DataType, Error, ErrorCode, Row, Value, Wide};
 
-use crate::{eval, hold, spanned, values};
+use crate::{Clause, Failure, eval, hold, spanned, values};
 
 /// The running result of one aggregate in one group.
 enum State {
@@ -77,14 +77,22 @@ fn keep(
     Ok(())
 }
 
+/// An error of the aggregate at `number`.
+fn of(number: usize) -> impl FnOnce(Error) -> Failure {
+    move |error| Failure {
+        clause: Some(Clause::Aggregate(number)),
+        error,
+    }
+}
+
 /// One row for each group, its keys and then its aggregates, in the order in
 /// which the groups appeared. Without keys there is one group, also of no rows.
 pub(crate) fn group<'a>(
     plan: &QueryPlan,
-    rows: impl Iterator<Item = Result<Row<'a>, Error>>,
+    rows: impl Iterator<Item = Result<Row<'a>, Failure>>,
     params: &[Value],
     bytes: &mut usize,
-) -> Result<Vec<Vec<Value>>, Error> {
+) -> Result<Vec<Vec<Value>>, Failure> {
     let width = plan.aggregates.len();
     let fresh = || plan.aggregates.iter().map(State::new);
     let mut groups: HashMap<Vec<Value>, usize> = HashMap::new();
@@ -120,11 +128,12 @@ pub(crate) fn group<'a>(
         for (number, (aggregate, state)) in plan.aggregates.iter().zip(own).enumerate() {
             let span = plan.spans.aggregates.get(number);
             let value = match &aggregate.argument {
-                Some(argument) => spanned(eval(argument, row, params), span)?,
+                Some(argument) => spanned(eval(argument, row, params), span).map_err(of(number))?,
                 None => Value::Boolean(true),
             };
             if !value.is_null() {
-                spanned(state.add(value, aggregate.data_type, bytes), span)?;
+                let added = state.add(value, aggregate.data_type, bytes);
+                spanned(added, span).map_err(of(number))?;
             }
         }
     }
@@ -138,7 +147,7 @@ pub(crate) fn group<'a>(
         for (number, aggregate) in plan.aggregates.iter().enumerate() {
             let state = states.next().expect("a state for each aggregate");
             let value = state.finish(aggregate.data_type);
-            row.push(spanned(value, plan.spans.aggregates.get(number))?);
+            row.push(spanned(value, plan.spans.aggregates.get(number)).map_err(of(number))?);
         }
     }
     Ok(found)

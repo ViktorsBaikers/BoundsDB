@@ -4,23 +4,16 @@ use std::collections::HashMap;
 
 use boundsdb_catalog::Change;
 use boundsdb_types::{Digest, Error, ErrorCode, Revision, TransactionId, limits};
-use boundsdb_wal::Op;
 use boundsdb_wal::frame::open_frame;
+use boundsdb_wal::{Op, ops};
 
-use crate::open::{HEADER_END, LOG};
+use crate::open::{HEADER_END, LOG, corrupt_at};
 use crate::root::{Root, Source};
 
 pub(crate) type Identities = HashMap<TransactionId, Revision>;
 
 fn damaged(why: &str) -> Error {
     Error::new(ErrorCode::Corrupt, why)
-}
-
-fn corrupt_at(offset: u64, what: impl std::fmt::Display) -> Error {
-    let message = format!("{LOG}: {what} at offset {offset}");
-    Error::new(ErrorCode::Corrupt, message)
-        .with("file", LOG)
-        .with("offset", offset)
 }
 
 /// Applies one operation. A refusal leaves the state unfit for use.
@@ -104,7 +97,8 @@ pub(crate) fn from_checkpoint(
 }
 
 /// Verifies and applies the whole frame at `offset`, which follows `previous`
-/// as `revision`, and returns its digest.
+/// as `revision`, and returns its digest. Each operation is applied and charged
+/// before the next is decoded. A refusal leaves the state unfit for use.
 pub(crate) fn apply_frame(
     root: &mut Root,
     identities: &mut Identities,
@@ -113,27 +107,29 @@ pub(crate) fn apply_frame(
     revision: u64,
     previous: Digest,
 ) -> Result<Digest, Error> {
-    let fail = |what: &str| corrupt_at(offset, what);
-    let (frame, header, digest) = boundsdb_wal::decode(bytes).map_err(|e| fail(&e.message))?;
-    if frame.revision.0 != revision || header.previous_digest != previous {
+    let fail = |what: &str| corrupt_at(LOG, offset, what);
+    let (header, body, digest) =
+        open_frame(bytes).ok_or_else(|| fail("a frame does not verify"))?;
+    if header.revision.0 != revision || header.previous_digest != previous {
         return Err(fail("a frame is out of place"));
     }
     if revision > limits::MAX_COMMITS {
         return Err(fail("more commits than the limit"));
     }
-    for op in frame.ops {
-        apply(root, identities, op, Source::Log).map_err(|e| fail(&e.message))?;
+    for op in ops::read_ops(body, header.op_count as usize) {
+        op.and_then(|op| apply(root, identities, op, Source::Log))
+            .map_err(|e| fail(&e.message))?;
     }
-    if root.catalog().version() != frame.catalog_version {
+    if root.catalog().version() != header.catalog_version {
         return Err(fail("the catalog version does not match"));
     }
     if identities
-        .insert(frame.transaction, frame.revision)
+        .insert(header.transaction, header.revision)
         .is_some()
     {
         return Err(fail("an identity is committed twice"));
     }
-    root.revision = frame.revision;
+    root.revision = header.revision;
     Ok(digest)
 }
 
@@ -193,7 +189,7 @@ impl Replay {
         let offset = self.at.log_end;
         let log_end = offset + bytes.len() as u64;
         if log_end.saturating_sub(self.base.log_end) > limits::MAX_LOG_SINCE_CHECKPOINT {
-            return Err(corrupt_at(offset, "more log than the limit"));
+            return Err(corrupt_at(LOG, offset, "more log than the limit"));
         }
         let revision = self.at.revision.0 + 1;
         let digest = if revision > self.base.revision.0 {
@@ -208,18 +204,22 @@ impl Replay {
         } else {
             // Its operations are in the checkpoint: decoding them into values
             // again would only cost memory.
-            let (header, _, digest) =
-                open_frame(bytes).ok_or_else(|| corrupt_at(offset, "a frame does not verify"))?;
+            let (header, _, digest) = open_frame(bytes)
+                .ok_or_else(|| corrupt_at(LOG, offset, "a frame does not verify"))?;
             if header.revision.0 != revision || header.previous_digest != self.at.digest {
-                return Err(corrupt_at(offset, "a frame is out of place"));
+                return Err(corrupt_at(LOG, offset, "a frame is out of place"));
             }
             if self.identities.get(&header.transaction) != Some(&header.revision) {
-                return Err(corrupt_at(offset, "the checkpoint lacks an identity"));
+                return Err(corrupt_at(LOG, offset, "the checkpoint lacks an identity"));
             }
             if revision == self.base.revision.0
                 && header.catalog_version != self.root.catalog().version()
             {
-                return Err(corrupt_at(offset, "the catalog version does not match"));
+                return Err(corrupt_at(
+                    LOG,
+                    offset,
+                    "the catalog version does not match",
+                ));
             }
             digest
         };
@@ -232,6 +232,7 @@ impl Replay {
             && (self.at != self.base || self.identities.len() as u64 != revision)
         {
             return Err(corrupt_at(
+                LOG,
                 offset,
                 "the checkpoint does not match its frame",
             ));
@@ -243,10 +244,15 @@ impl Replay {
     /// The log holds the checkpoint and every mark.
     pub fn finish(self) -> Result<(Root, Identities), Error> {
         if self.at.revision < self.base.revision {
-            return Err(corrupt_at(self.at.log_end, "ends before the checkpoint"));
+            return Err(corrupt_at(
+                LOG,
+                self.at.log_end,
+                "ends before the checkpoint",
+            ));
         }
         if !self.wanted.is_empty() {
             return Err(corrupt_at(
+                LOG,
                 HEADER_END,
                 "no frame matches a frontier record or checkpoint",
             ));
@@ -366,6 +372,64 @@ mod tests {
         assert_eq!((root.bytes(), root.row_count(TableId(1))), (0, 0));
         // The older root is untouched.
         assert_eq!((before.bytes(), before.row_count(TableId(1))), (held, 3));
+    }
+
+    #[test]
+    fn a_frame_is_charged_before_its_next_operation_is_decoded() {
+        let table = Table {
+            id: TableId(1),
+            name: "t".into(),
+            next_field_id: 2,
+            columns: vec![ColumnDef {
+                id: FieldId(1),
+                name: "a".into(),
+                data_type: DataType::BigInt,
+                nullable: true,
+            }],
+            keys: Vec::new(),
+            checks: Vec::new(),
+        };
+        let nulls = |first_row_id| Op::InsertRows {
+            table: TableId(1),
+            rows: Arc::new(RowBlock {
+                first_row_id,
+                fields: vec![FieldId(1)],
+                types: vec![DataType::BigInt],
+                values: vec![Value::Null; 100],
+            }),
+        };
+        let create = Op::Change(Change::CreateTable {
+            table,
+            next_row_id: 1,
+        });
+        let frame = Frame {
+            transaction: TransactionId([1; 16]),
+            revision: Revision(1),
+            catalog_version: 1,
+            ops: vec![create, nulls(1), nulls(101)],
+        };
+        let (bytes, _) = boundsdb_wal::encode(&frame, [5; 32]).unwrap();
+        let (header, body, _) = open_frame(&bytes).unwrap();
+        // The codec byte of the last operation, which stands after its tag,
+        // length and table.
+        let mut last = Vec::new();
+        ops::encode_op(&frame.ops[2], &mut last);
+        let mut body = body.to_vec();
+        let at = body.len() - last.len() + 9;
+        body[at] = 1;
+        let (bytes, _) = boundsdb_wal::frame::seal_frame(&header, &body);
+        let refusal = |max_bytes| {
+            let mut root = Root::default();
+            root.max_bytes = Some(max_bytes);
+            let mut identities = Identities::new();
+            let applied = apply_frame(&mut root, &mut identities, &bytes, 96, 1, [5; 32]);
+            applied.unwrap_err().message
+        };
+        let whole = refusal(limits::MAX_STORE_BYTES);
+        assert!(whole.contains("an unknown row codec"), "{whole}");
+        // The first rows fit no more, so the damaged ones are never reached.
+        let charged = refusal(2000);
+        assert!(charged.contains("MAX_STORE_BYTES"), "{charged}");
     }
 
     #[test]

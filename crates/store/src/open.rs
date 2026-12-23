@@ -13,6 +13,7 @@ use boundsdb_wal::{
 use crate::boot::{self, BOOT_BYTES, Boot};
 use crate::checkpoint::{self, TMP_CHECKPOINT};
 use crate::commit::Writer;
+use crate::judge::judge;
 use crate::notice::{self, MAX_NOTICES_BYTES};
 use crate::replay::{Mark, Replay};
 use crate::{Notice, NoticeKind, Root, Vfs, VfsFile};
@@ -22,10 +23,10 @@ pub(crate) const BOOT: [&str; 2] = ["boot-0", "boot-1"];
 pub(crate) const FRONTIER: [&str; 2] = ["frontier-0", "frontier-1"];
 pub(crate) const LOG: &str = "log-00000001";
 pub(crate) const NOTICES: &str = "notices";
-const REQUIRED: [&str; 6] = [LOCK, BOOT[0], BOOT[1], FRONTIER[0], FRONTIER[1], LOG];
+pub(crate) const REQUIRED: [&str; 6] = [LOCK, BOOT[0], BOOT[1], FRONTIER[0], FRONTIER[1], LOG];
 pub(crate) const TMP_BOOT: &str = "tmp-boot";
 pub(crate) const TMP_NOTICES: &str = "tmp-notices";
-const TMP_FRONTIER: &str = "tmp-frontier";
+pub(crate) const TMP_FRONTIER: &str = "tmp-frontier";
 const TEMPORARY: [&str; 4] = [TMP_BOOT, TMP_NOTICES, TMP_CHECKPOINT, TMP_FRONTIER];
 pub(crate) const HEADER_END: u64 = LOG_HEADER_BYTES as u64;
 
@@ -50,7 +51,7 @@ pub(crate) fn corrupt(file: &str, what: impl Display) -> Error {
     Error::new(ErrorCode::Corrupt, format!("{file}: {what}")).with("file", file)
 }
 
-fn corrupt_at(file: &str, offset: u64, what: &str) -> Error {
+pub(crate) fn corrupt_at(file: &str, offset: u64, what: impl Display) -> Error {
     corrupt(file, format!("{what} at offset {offset}")).with("offset", offset)
 }
 
@@ -85,7 +86,7 @@ pub(crate) fn unreadable(dir: &Path, name: &str, error: io::Error) -> Error {
 }
 
 /// `None` for a missing or damaged file.
-fn probe(
+pub(crate) fn probe(
     vfs: &dyn Vfs,
     dir: &Path,
     name: &str,
@@ -108,17 +109,17 @@ fn load(vfs: &dyn Vfs, dir: &Path, name: &str, max: usize) -> Result<(Vec<u8>, u
     })
 }
 
-fn boot_slot(bytes: &[u8], length: u64, index: usize) -> Option<Boot> {
+pub(crate) fn boot_slot(bytes: &[u8], length: u64, index: usize) -> Option<Boot> {
     Boot::decode(bytes)
         .filter(|slot| length == BOOT_BYTES as u64 && slot.generation % 2 == index as u64)
 }
 
-fn names_checkpoint(slot: &Boot) -> bool {
+pub(crate) fn names_checkpoint(slot: &Boot) -> bool {
     (slot.checkpoint_revision, slot.checkpoint_length) != (Revision(0), 0)
         || slot.checkpoint_digest != [0; 32]
 }
 
-fn frontier_record(
+pub(crate) fn frontier_record(
     bytes: &[u8],
     length: u64,
     index: usize,
@@ -131,14 +132,10 @@ fn frontier_record(
     })
 }
 
-fn header_digest(header: &[u8], database_id: DatabaseId) -> Option<Digest> {
+pub(crate) fn header_digest(header: &[u8], database_id: DatabaseId) -> Option<Digest> {
     LogHeader::decode(header)
         .filter(|(header, _)| header.database_id == database_id)
         .map(|(_, digest)| digest)
-}
-
-fn matches_header(record: &Frontier, digest: Digest) -> bool {
-    (record.revision, record.log_end, record.frame_digest) == (Revision(0), HEADER_END, digest)
 }
 
 pub(crate) fn sync_dir(vfs: &dyn Vfs, dir: &Path) -> Result<(), Error> {
@@ -224,21 +221,12 @@ pub(crate) fn open(
     }
 }
 
-fn foreign(dir: &Path) -> Error {
+pub(crate) fn foreign(dir: &Path) -> Error {
     let message = format!("{} is not a BoundsDB database", dir.display());
     Error::new(ErrorCode::NotADatabase, message)
 }
 
-fn is_store_name(name: &str) -> bool {
-    REQUIRED.contains(&name)
-        || matches!(
-            name,
-            NOTICES | TMP_BOOT | TMP_NOTICES | TMP_CHECKPOINT | TMP_FRONTIER
-        )
-        || is_checkpoint_name(name)
-}
-
-fn is_checkpoint_name(name: &str) -> bool {
+pub(crate) fn is_checkpoint_name(name: &str) -> bool {
     checkpoint_generation(name).is_some()
 }
 
@@ -249,134 +237,6 @@ fn checkpoint_generation(name: &str) -> Option<u64> {
         return None;
     }
     u64::from_str_radix(digits, 16).ok()
-}
-
-/// Judges a directory in which a required file is missing.
-fn judge(
-    vfs: &dyn Vfs,
-    dir: &Path,
-    names: &[OsString],
-    lock_length: Option<u64>,
-    missing: &str,
-) -> Result<Error, Error> {
-    let names: Vec<Option<&str>> = names.iter().map(|name| name.to_str()).collect();
-    let has = |wanted: &str| names.contains(&Some(wanted));
-    let ours = |name: &Option<&str>| name.is_some_and(is_store_name);
-    let checkpoints = || {
-        let all = names.iter().flatten().copied();
-        all.filter(|name| is_checkpoint_name(name))
-    };
-    let starts = |name: &str, magic: &[u8; 8]| {
-        probe(vfs, dir, name, 8).map(|found| found.is_some_and(|(bytes, _)| bytes == magic))
-    };
-
-    let other_names = !names.iter().all(ours) || lock_length.is_some_and(|length| length > 0);
-    let has_magic = || -> Result<bool, Error> {
-        let candidates = BOOT
-            .into_iter()
-            .map(|name| (name, b"BNDSBOOT"))
-            .chain([(LOG, b"BNDSLOGS")])
-            .chain(checkpoints().map(|name| (name, b"BNDSCKPT")));
-        for (name, magic) in candidates {
-            if starts(name, magic)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    };
-    let no_store_file = || !names.iter().any(|name| ours(name) && *name != Some(LOCK));
-    if (lock_length.is_none() && no_store_file()) || (other_names && !has_magic()?) {
-        return Ok(foreign(dir));
-    }
-
-    let unfinished = lock_length == Some(0)
-        && BOOT.iter().any(|name| !has(name))
-        && init_can_leave(vfs, dir, &names)?;
-    if unfinished {
-        let message = format!(
-            "{}: init did not finish or is still running; run `boundsdb doctor` again when it \
-             may be running, otherwise use a path outside this directory that does not exist yet",
-            dir.display()
-        );
-        return Ok(Error::new(ErrorCode::NotADatabase, message));
-    }
-    Ok(corrupt(missing, "is missing or is not a regular file"))
-}
-
-/// Case (b) of the missing-file rule: every file beside the empty `LOCK` is one
-/// that init creates, with content that init can leave.
-fn init_can_leave(vfs: &dyn Vfs, dir: &Path, names: &[Option<&str>]) -> Result<bool, Error> {
-    let has = |wanted: &str| names.contains(&Some(wanted));
-    let others = [
-        LOG,
-        FRONTIER[0],
-        FRONTIER[1],
-        NOTICES,
-        TMP_NOTICES,
-        TMP_BOOT,
-        TMP_FRONTIER,
-    ];
-    let created = |name| name == LOCK || BOOT.contains(&name) || others.contains(&name);
-    if !names.iter().all(|name| name.is_some_and(created)) {
-        return Ok(false);
-    }
-    let mut database_id = None;
-    if let Some(index) = BOOT.iter().position(|name| has(name)) {
-        database_id = written_slot(vfs, dir, index)?;
-        if database_id.is_none() {
-            return Ok(false);
-        }
-    }
-    for name in others.into_iter().filter(|name| has(name)) {
-        // `None` here is a name that is not a regular file.
-        let Some((bytes, length)) = probe(vfs, dir, name, MAX_NOTICES_BYTES)? else {
-            return Ok(false);
-        };
-        // Without a boot slot, a notices file is checked against its own ID.
-        let notices = || {
-            let own = || Some(DatabaseId(bytes.get(16..32)?.try_into().ok()?));
-            notice::decode(&bytes, database_id.or_else(own)?)
-        };
-        let left = match name {
-            LOG => length <= HEADER_END,
-            NOTICES => notices().is_some_and(|records| records.is_empty()),
-            TMP_NOTICES => notices().is_none_or(|records| records.is_empty()),
-            TMP_BOOT => Boot::decode(&bytes)
-                .is_none_or(|slot| slot.generation <= 1 && !names_checkpoint(&slot)),
-            _ => bytes
-                .get(..FRONTIER_BYTES)
-                .and_then(Frontier::decode)
-                .is_none_or(|record| record.revision == Revision(0)),
-        };
-        if !left {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// The database ID of the one boot slot left, if it, the log header and both
-/// frontier records are what init writes.
-fn written_slot(vfs: &dyn Vfs, dir: &Path, index: usize) -> Result<Option<DatabaseId>, Error> {
-    let slot = probe(vfs, dir, BOOT[index], BOOT_BYTES)?
-        .and_then(|(bytes, length)| boot_slot(&bytes, length, index))
-        .filter(|slot| slot.generation <= 1 && !names_checkpoint(slot));
-    let Some(slot) = slot else {
-        return Ok(None);
-    };
-    let digest = probe(vfs, dir, LOG, LOG_HEADER_BYTES)?
-        .and_then(|(bytes, _)| header_digest(&bytes, slot.database_id));
-    let Some(digest) = digest else {
-        return Ok(None);
-    };
-    for (index, name) in FRONTIER.into_iter().enumerate() {
-        let record = probe(vfs, dir, name, FRONTIER_BYTES)?
-            .and_then(|(bytes, length)| frontier_record(&bytes, length, index, slot.database_id));
-        if !record.is_some_and(|record| matches_header(&record, digest)) {
-            return Ok(None);
-        }
-    }
-    Ok(Some(slot.database_id))
 }
 
 /// What open steps 7 to 10 write.

@@ -1,11 +1,14 @@
-use boundsdb_types::{DataType, Error, ErrorCode, Revision, Span, Value, Wide};
+use boundsdb_runtime::{Clause, run_by_clause};
+use boundsdb_types::{DataType, Error, ErrorCode, Revision, Value, Wide};
 
 use crate::Database;
+use crate::session::named;
 
 /// Two expressions to total over the same rows of one table.
 #[derive(Debug, Clone, Copy)]
 pub struct Comparison<'a> {
-    /// The table to read.
+    /// The stored name of the table, exact in case, as `boundsdb catalog` prints it.
+    /// A name that was written without quotes is stored in lower case.
     pub table: &'a str,
     /// The first expression.
     pub baseline: &'a str,
@@ -49,33 +52,27 @@ impl Database {
     /// Compares two expressions over the newest revision.
     pub fn compare(&self, request: &Comparison<'_>) -> Result<ComparisonResult, Error> {
         let root = self.store.root();
-        let mut plan = boundsdb_binder::bind_comparison(
+        let plan = boundsdb_binder::bind_comparison(
             root.catalog(),
             request.table,
             request.baseline,
             request.candidate,
             request.filter,
         )?;
-        // Each input is its own text, so two of their spans can be equal. The
-        // run gets the number of the input in place of each span, on line zero,
-        // which no text has.
-        let spans = std::mem::take(&mut plan.query.spans);
-        let mark = |input| Span {
-            start: input,
-            end: input,
-            line: 0,
-            column: 0,
-        };
-        plan.query.spans.aggregates = vec![mark(0), mark(1)];
-        plan.query.spans.filter = Some(mark(2));
         let rows = root.rows(plan.query.table);
-        let totals = boundsdb_runtime::run(&plan.query, rows, &[]).map_err(|mut error| {
-            let Some(found) = error.span.filter(|span| span.line == 0) else {
-                return error;
+        let totals = run_by_clause(&plan.query, rows, &[]).map_err(|failure| {
+            let table = root.catalog().table(plan.query.table);
+            let error = named(table.map(|t| &**t), failure.error);
+            let input = match failure.clause {
+                Some(Clause::Filter) => Some("filter"),
+                // The columns of the plan carry the names of the inputs.
+                Some(Clause::Aggregate(at)) => plan.query.columns.get(at).map(|c| c.name.as_str()),
+                None => None,
             };
-            let input = found.start as usize;
-            error.span = spans.aggregates.get(input).copied().or(spans.filter);
-            error.with("input", ["baseline", "candidate", "filter"][input])
+            match input {
+                Some(input) => error.with("input", input),
+                None => error,
+            }
         })?;
         let data_type = plan.data_type;
         let mut totals = totals.into_iter().flatten();

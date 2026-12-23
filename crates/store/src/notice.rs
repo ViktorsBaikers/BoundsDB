@@ -4,15 +4,20 @@ use boundsdb_wal::{field, seal};
 pub const MAX_NOTICES: usize = 16;
 pub const MAX_NOTICES_BYTES: usize = 32 + MAX_NOTICES * 32 + 32;
 
+/// What an open found that the host should know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NoticeKind {
+    /// One of the two records of the newest commit was damaged; keep a copy of the database.
     FrontierRecordDamaged = 1,
+    /// An unacknowledged end of the log was discarded; look the last transaction up before a retry.
     TailDiscarded = 2,
+    /// The record of earlier notices was damaged; the data needs no action.
     NoticesDamaged = 3,
 }
 
 impl NoticeKind {
+    /// The name in output, such as `TAIL_DISCARDED`.
     pub fn as_str(self) -> &'static str {
         match self {
             NoticeKind::FrontierRecordDamaged => "FRONTIER_RECORD_DAMAGED",
@@ -22,13 +27,19 @@ impl NoticeKind {
     }
 }
 
+/// One finding of an open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Notice {
+    /// What was found.
     pub kind: NoticeKind,
+    /// Which frontier record, 0 or 1; zero for the other kinds.
     pub slot: u32,
+    /// The newest revision at that open.
     pub revision: Revision,
+    /// Where the discarded end of the log began, in bytes; zero for the other kinds.
     pub offset: u64,
+    /// How many bytes were discarded; zero for the other kinds.
     pub length: u64,
 }
 

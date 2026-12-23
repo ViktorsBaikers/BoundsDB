@@ -1,10 +1,13 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use boundsdb_binder::{InsertPlan, Plan};
+use boundsdb_catalog::Table;
 use boundsdb_store::Root;
 use boundsdb_syntax::{Parsed, parse_statement};
-use boundsdb_txn::{RowCheck, Transaction, Write};
-use boundsdb_types::{Column, Error, ErrorCode, Expr, Revision, Row, TransactionId, Value, assign};
+use boundsdb_txn::{RowCheck, Transaction, Write, aborted};
+use boundsdb_types::{
+    Column, ColumnAt, Error, ErrorCode, Expr, Revision, Row, TransactionId, Value, assign,
+};
 
 use crate::{Database, Prepared, StatementKind};
 
@@ -70,11 +73,6 @@ fn state(message: &str) -> Error {
     Error::new(ErrorCode::TxnState, message)
 }
 
-fn aborted() -> Error {
-    let message = "an earlier statement of this transaction failed";
-    Error::new(ErrorCode::TxnAborted, message)
-}
-
 pub(crate) fn scope() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -130,11 +128,25 @@ fn stage(transaction: &mut Transaction, plan: &Plan, params: &[Value]) -> Result
     }
 }
 
+/// Fills the `columns` detail of an error that could not name its column.
+pub(crate) fn named(table: Option<&Table>, mut error: Error) -> Error {
+    let column = match (error.unnamed_column.take(), table) {
+        (Some(ColumnAt::Position(at)), Some(table)) => table.columns.get(at),
+        (Some(ColumnAt::Field(id)), Some(table)) => table.column_by_id(id),
+        _ => None,
+    };
+    match column {
+        Some(column) => error.with("columns", &column.name),
+        None => error,
+    }
+}
+
 /// Answers a read from `root`, which its plan was bound or checked against.
 fn read(root: &Root, plan: &Plan, params: &[Value], uncommitted: bool) -> Result<Outcome, Error> {
     let (columns, rows) = match plan {
         Plan::Query(query) => {
-            let rows = boundsdb_runtime::run(query, root.rows(query.table), params)?;
+            let rows = boundsdb_runtime::run(query, root.rows(query.table), params)
+                .map_err(|error| named(root.catalog().table(query.table).map(|t| &**t), error))?;
             (query.columns.clone(), rows)
         }
         Plan::Explain(query) => boundsdb_binder::explain(query, root.catalog())?,
@@ -235,14 +247,12 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Replaces the position that a parse error has in an `INSERT` row without a
-    /// column list by the name of the column.
-    fn name_column(&self, mut error: Error) -> Error {
-        let position = error.details.iter().position(|(key, _)| *key == "position");
-        let Some(position) = position else {
+    /// Names the column that a parse error gives by position: that of a value in
+    /// an `INSERT` row without a column list.
+    fn name_column(&self, error: Error) -> Error {
+        if error.unnamed_column.is_none() {
             return error;
-        };
-        let (_, position) = error.details.remove(position);
+        }
         let pinned;
         let catalog = match &self.transaction {
             Some(transaction) => transaction.root().catalog(),
@@ -252,11 +262,7 @@ impl<'a> Session<'a> {
             }
         };
         let table = error.detail("table").and_then(|name| catalog.find(name));
-        let column = table.and_then(|table| table.columns.get(position.parse::<usize>().ok()?));
-        match column {
-            Some(column) => error.with("columns", &column.name),
-            None => error,
-        }
+        named(table.map(|t| &**t), error)
     }
 
     /// Parses a statement; refuses it in a failed transaction unless it ends it.
@@ -285,6 +291,42 @@ impl<'a> Session<'a> {
     }
 
     /// Parses and binds one statement so that it can be run again.
+    ///
+    /// A `?` in a `SELECT`, also under `EXPLAIN`, stands where a value does and
+    /// takes the type of its place; where nothing around it gives one, write
+    /// `CAST(? AS type)`. The marks take the values in the order in which they
+    /// are written: there is no `?1`. No other statement takes a mark, so none
+    /// stands in `VALUES`.
+    ///
+    /// ```
+    /// # use boundsdb::{Database, ErrorCode, Outcome, Value};
+    /// # fn main() -> Result<(), boundsdb::Error> {
+    /// # let name = format!("boundsdb-marks-{}", std::process::id());
+    /// # let path = std::env::temp_dir().join(name);
+    /// # let database = Database::init(&path)?;
+    /// let mut session = database.session();
+    /// session.execute("CREATE TABLE t (a BIGINT, b TEXT)", &[])?;
+    /// session.execute("INSERT INTO t VALUES (7, 'x')", &[])?;
+    /// let found = session.execute(
+    ///     "SELECT b, CAST(? AS TEXT) FROM t WHERE a = ?",
+    ///     &[Value::Text("y".into()), Value::BigInt(7)],
+    /// )?;
+    /// let Outcome::Rows(found) = found else { panic!() };
+    /// assert_eq!(found.rows, [[Value::Text("x".into()), Value::Text("y".into())]]);
+    /// for refused in [
+    ///     "SELECT ? FROM t",
+    ///     "SELECT a FROM t WHERE a = ?1",
+    ///     "INSERT INTO t VALUES (?, 'x')",
+    /// ] {
+    ///     let error = session.prepare(refused).map_err(|e| e.code).err();
+    ///     assert_eq!(error, Some(ErrorCode::Unsupported), "{refused}");
+    /// }
+    /// # drop(session);
+    /// # database.close()?;
+    /// # std::fs::remove_dir_all(&path).expect("remove the example database");
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn prepare(&mut self, sql: &str) -> Result<Prepared, Error> {
         let parsed = self.parse(sql)?;
         let result = match &self.transaction {
@@ -295,6 +337,8 @@ impl<'a> Session<'a> {
     }
 
     /// Runs one statement. A write outside a transaction commits on success.
+    /// `params` gives one value for each `?`; see [`Session::prepare`] for where
+    /// one may stand.
     pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<Outcome, Error> {
         let parsed = self.parse(sql)?;
         match &self.transaction {
@@ -337,6 +381,7 @@ impl<'a> Session<'a> {
     }
 
     /// Runs a prepared statement of this open database.
+    /// `params` gives one value for each `?`, as [`Session::prepare`] describes.
     pub fn execute_prepared(
         &mut self,
         prepared: &Prepared,

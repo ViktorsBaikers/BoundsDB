@@ -9,12 +9,15 @@ fn invalid(message: String) -> Error {
     Error::new(ErrorCode::InvalidArgument, message)
 }
 
+/// The options, the required ones first.
+pub const NAMES: [&str; 4] = ["--table", "--baseline", "--candidate", "--where"];
+
 pub fn run(path: &Path, options: &[OsString]) -> Result<(), Error> {
-    const NAMES: [&str; 4] = ["--table", "--baseline", "--candidate", "--where"];
     let mut found: [Option<&str>; 4] = [None; 4];
     for pair in options.chunks(2) {
         let [name, value] = pair else {
-            return Err(invalid("an option lacks its value".into()));
+            let message = format!("`{}` lacks its value", pair[0].display());
+            return Err(invalid(message));
         };
         let at = NAMES.iter().position(|known| name == known);
         let at = at.ok_or_else(|| invalid(format!("unknown option {}", name.display())))?;
@@ -23,9 +26,10 @@ pub fn run(path: &Path, options: &[OsString]) -> Result<(), Error> {
         }
     }
     let [Some(table), Some(baseline), Some(candidate), filter] = found else {
-        return Err(invalid(
-            "compare needs --table, --baseline and --candidate".into(),
-        ));
+        let required = NAMES.iter().zip(found).take(3);
+        let missing = required.filter_map(|(name, value)| value.is_none().then_some(*name));
+        let missing: Vec<&str> = missing.collect();
+        return Err(invalid(format!("compare needs {}", missing.join(", "))));
     };
     let result = crate::open(path)?.compare(&Comparison {
         table,

@@ -1,8 +1,6 @@
 use boundsdb_catalog::{Catalog, Change, Check, ColumnDef, Key, Table};
 use boundsdb_syntax::ast::{CreateTable, Name};
-use boundsdb_types::{
-    ConstraintId, DataType, Error, ErrorCode, FieldId, Span, TableId, limit_exceeded,
-};
+use boundsdb_types::{ConstraintId, Error, ErrorCode, FieldId, Span, TableId, limit_exceeded};
 
 use crate::at;
 use crate::expr::Binder;
@@ -81,11 +79,7 @@ pub(crate) fn create_table(create: &CreateTable, catalog: &Catalog) -> Result<Ch
     let mut literals = 0;
     for source in &create.checks {
         let mut binder = Binder::new(Some(&table), Some(&table.name), &mut literals);
-        let expr = binder.expression(source, Some(DataType::Boolean))?;
-        if expr.data_type != DataType::Boolean {
-            let message = format!("CHECK needs BOOLEAN, not {}", expr.data_type);
-            return Err(at(ErrorCode::TypeMismatch, message, source.span));
-        }
+        let expr = binder.clause(source, "CHECK")?;
         let id = ConstraintId(take(&mut next, source.span)?);
         table.checks.push(Check { id, expr });
     }

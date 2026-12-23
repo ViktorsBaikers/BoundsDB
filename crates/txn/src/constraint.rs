@@ -19,7 +19,9 @@ fn refused(table: &Table, constraint: &Check, error: Error) -> Error {
     });
     let columns = fields.into_iter().filter_map(|id| table.column_by_id(id));
     let columns: Vec<&str> = columns.map(|column| column.name.as_str()).collect();
-    let error = error.with("table", &table.name);
+    let mut error = error.with("table", &table.name);
+    // The columns are named here, so the facade has none to add.
+    error.unnamed_column = None;
     let error = match columns.is_empty() {
         true => error,
         false => error.with("columns", columns.join(",")),
