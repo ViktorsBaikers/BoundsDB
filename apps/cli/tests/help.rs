@@ -1,0 +1,413 @@
+//! The commands that the help prints, run by a shell exactly as printed.
+#![cfg(unix)]
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use boundsdb::{Error, ErrorCode};
+
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new(name: &str) -> Temp {
+        let path = std::env::temp_dir().join(format!("boundsdb-h-{name}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Temp(path)
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn help(topic: &str) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_boundsdb"))
+        .args(["help", topic])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{topic}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The command lines of a topic that name no placeholder.
+fn commands(topic: &str) -> Vec<String> {
+    let text = help(topic);
+    let lines = text.lines().filter_map(|line| line.strip_prefix("  "));
+    lines
+        .filter(|line| line.starts_with("boundsdb ") && !line.contains(" PATH "))
+        .map(String::from)
+        .collect()
+}
+
+/// Runs a line with the tool on `PATH`, in this directory.
+fn shell(dir: &Path, line: &str) -> Output {
+    let tool = Path::new(env!("CARGO_BIN_EXE_boundsdb"));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = [tool.parent().unwrap().to_path_buf()];
+    let path = std::env::join_paths(dirs.into_iter().chain(std::env::split_paths(&path)));
+    Command::new("sh")
+        .args(["-c", line])
+        .current_dir(dir)
+        .env("PATH", path.unwrap())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn said(dir: &Path, line: &str) -> String {
+    let out = shell(dir, line);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!((out.status.code(), &*err), (Some(0), ""), "{line}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn journey_from_help() {
+    let temp = Temp::new("journey");
+    let commands = commands("commands");
+    let [setup @ .., rows, sums, compare] = &commands[..] else {
+        panic!("{commands:?}");
+    };
+    let [init, create, rolled_back, committed] = setup else {
+        panic!("{commands:?}");
+    };
+    said(&temp.0, init);
+    said(&temp.0, create);
+    let found = said(&temp.0, rolled_back);
+    assert!(
+        found.contains(r#""kind":"rollback","revision":"1""#),
+        "{found}"
+    );
+    said(&temp.0, committed);
+    // Each command is a new process, so the second round reads after a restart.
+    for _ in 0..2 {
+        let found = said(&temp.0, rows);
+        let classes = r#""rows":[["H","180"],["L","220"],["M","600"]]"#;
+        assert!(found.contains(classes), "{found}");
+        assert!(found.contains(r#""revision":"2""#), "{found}");
+        let found = said(&temp.0, sums);
+        assert!(found.contains(r#""rows":[["2000","2500"]]"#), "{found}");
+        let found = said(&temp.0, compare);
+        let totals = r#""baseline":"2000","candidate":"2500","difference":"500""#;
+        assert!(found.contains(totals), "{found}");
+    }
+}
+
+#[test]
+fn help_lists_every_error_code() {
+    let errors = help("errors");
+    let expected: Vec<String> = ErrorCode::ALL
+        .iter()
+        .map(|&code| {
+            let action = Error::new(code, "").action().to_owned();
+            format!("{} (exit {}): {action}", code.as_str(), code.exit())
+        })
+        .collect();
+    assert_eq!(errors.lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn recovery_example_runs() {
+    let temp = Temp::new("recovery");
+    for line in &commands("commands")[..4] {
+        said(&temp.0, line);
+    }
+    let example = commands("recovery");
+    let [lookup, retry] = &example[..] else {
+        panic!("{example:?}");
+    };
+    let found = said(&temp.0, lookup);
+    assert!(found.contains(r#""status":"not_committed""#), "{found}");
+    let found = said(&temp.0, retry);
+    let commit = r#""kind":"commit","transaction":"00000000000000000000000000000001","revision":"3","rows":"1""#;
+    assert!(found.contains(commit), "{found}");
+    let found = said(&temp.0, lookup);
+    assert!(found.contains(r#""status":"committed""#), "{found}");
+
+    let again = shell(&temp.0, retry);
+    let error = String::from_utf8_lossy(&again.stderr);
+    assert_eq!(
+        again.status.code(),
+        Some(ErrorCode::DuplicateTransaction.exit().into()),
+        "{error}"
+    );
+    assert!(
+        error.contains(r#""code":"DUPLICATE_TRANSACTION""#),
+        "{error}"
+    );
+    let found = said(&temp.0, lookup);
+    assert!(found.contains(r#""revision":"3""#), "{found}");
+
+    let text = help("recovery").replace('\n', " ");
+    for sentence in [
+        "If it is not committed, run the same statements again under the same identity.",
+        "Before you paste a retry into a session, finish any `--` or `/*` comment typed before it: \
+         a BEGIN that a comment swallows does not run, so the statements after it would commit on \
+         their own and could add their rows twice.",
+        "Every open needs a little free space, also below a file-size limit. When the disk is \
+         full, free space or raise the limit and run the command again; nothing committed is lost.",
+        "If an init failed, run it on a path that does not exist yet.",
+    ] {
+        assert!(text.contains(sentence), "{text}");
+    }
+}
+
+/// Every statement form that `help sql` lists, as listed, with one instance.
+const FORMS: [(&str, &str); 14] = [
+    (
+        "CREATE TABLE name (column type [NOT NULL] [PRIMARY KEY] [UNIQUE] [CHECK (rule)], ...,\n  \
+         PRIMARY KEY (columns), UNIQUE (columns), CHECK (rule))",
+        "CREATE TABLE a (k BIGINT NOT NULL PRIMARY KEY, u TEXT UNIQUE CHECK (u <> ''), v BIGINT, \
+         w BIGINT, UNIQUE (k, v), CHECK (w > 0))",
+    ),
+    (
+        "ALTER TABLE name RENAME TO name",
+        "ALTER TABLE a RENAME TO b",
+    ),
+    (
+        "ALTER TABLE name RENAME COLUMN column TO name",
+        "ALTER TABLE b RENAME COLUMN v TO n",
+    ),
+    (
+        "ALTER TABLE name DROP COLUMN column     (not a column of a key or CHECK, nor the last one)",
+        "CREATE TABLE c (x BIGINT, y BIGINT); ALTER TABLE c DROP COLUMN y",
+    ),
+    ("DROP TABLE name", "DROP TABLE c"),
+    ("SHOW TABLES", "SHOW TABLES"),
+    ("DESCRIBE name", "DESCRIBE b"),
+    (
+        "INSERT INTO name [(columns)] VALUES (values), ...",
+        "INSERT INTO b VALUES (1, 'x', 2, 3); INSERT INTO b (k, w) VALUES (2, 1), (3, 1)",
+    ),
+    (
+        "BEGIN [TRANSACTION]",
+        "BEGIN; COMMIT; BEGIN TRANSACTION; COMMIT",
+    ),
+    (
+        "BEGIN TRANSACTION ID '32 hex digits'",
+        "BEGIN TRANSACTION ID '000000000000000000000000000000aa'; COMMIT",
+    ),
+    ("COMMIT", "BEGIN; COMMIT"),
+    ("ROLLBACK", "BEGIN; ROLLBACK"),
+    (
+        "SELECT items FROM name [WHERE condition] [GROUP BY expressions]\n  \
+         [ORDER BY expression [ASC|DESC] [NULLS FIRST|LAST], ...] [LIMIT n] [OFFSET n]",
+        "SELECT *, k AS a, u b FROM b WHERE (k + 1 - 1) * 1 = k AND NOT k <> k OR k != 0 AND \
+         k < 9 AND k <= 9 AND k > 0 AND k >= 0 AND k IN (1, 2) AND k NOT IN (7) AND k BETWEEN 0 \
+         AND 9 AND k NOT BETWEEN 7 AND 8 AND u IS NULL OR u IS NOT NULL ORDER BY a DESC NULLS \
+         FIRST, k ASC LIMIT 2 OFFSET 0; SELECT COUNT(*), COUNT(u), SUM(k), MIN(k), MAX(k), \
+         COALESCE(NULLIF(u, ''), 'n'), CASE WHEN u IS NULL THEN CAST(1 AS TEXT) END FROM b \
+         GROUP BY u ORDER BY u NULLS LAST",
+    ),
+    ("EXPLAIN SELECT ...", "EXPLAIN SELECT k FROM b"),
+];
+
+/// Runs statements through `sql -c`; the error line of a refusal.
+fn sql(db: &str, statements: &str) -> Result<(), String> {
+    let out = Command::new(env!("CARGO_BIN_EXE_boundsdb"))
+        .args(["sql", db, "-c", statements])
+        .output()
+        .unwrap();
+    match out.status.success() {
+        true => Ok(()),
+        false => Err(String::from_utf8(out.stderr).unwrap()),
+    }
+}
+
+fn refused(db: &str, statements: &str, code: ErrorCode) {
+    let error = sql(db, statements).expect_err(statements);
+    let code = format!("\"code\":\"{}\"", code.as_str());
+    assert!(error.contains(&code), "{statements}: {error}");
+}
+
+#[test]
+fn every_form_of_help_sql_runs() {
+    let temp = Temp::new("sql");
+    let db = temp.0.join("db");
+    let db = db.to_str().unwrap();
+    said(&temp.0, "boundsdb init db");
+
+    let text = help("sql");
+    let (_, listed) = text.split_once("commits on success.\n").unwrap();
+    let (listed, rules) = listed.split_once("\nAn item is ").unwrap();
+    let forms: Vec<&str> = FORMS.iter().map(|(form, _)| *form).collect();
+    assert_eq!(listed, forms.join("\n"));
+    for (form, instance) in FORMS {
+        sql(db, instance).unwrap_or_else(|error| panic!("{form}: {error}"));
+    }
+
+    // The DROP COLUMN rule of the list.
+    refused(
+        db,
+        "ALTER TABLE b DROP COLUMN k",
+        ErrorCode::DependentObject,
+    );
+    refused(
+        db,
+        "ALTER TABLE b DROP COLUMN w",
+        ErrorCode::DependentObject,
+    );
+    sql(db, "CREATE TABLE one (x BIGINT)").unwrap();
+    refused(
+        db,
+        "ALTER TABLE one DROP COLUMN x",
+        ErrorCode::InvalidArgument,
+    );
+
+    let whole = text.replace('\n', " ");
+    for sentence in [
+        "An item is `*` or an expression, with an optional [AS] name.",
+        "Expressions: literals, columns, + - *, = <> != < <= > >=, AND, OR, NOT, [NOT] IN (values), \
+         [NOT] BETWEEN low AND high, IS [NOT] NULL, CASE, CAST(value AS type), COALESCE, NULLIF, \
+         and in a SELECT also COUNT(*), COUNT, SUM, MIN and MAX.",
+        "NULL sorts last unless NULLS FIRST.",
+    ] {
+        assert!(whole.contains(sentence), "{whole}");
+    }
+    let types = help("types").replace('\n', " ");
+    let results = "Integer results are HUGEINT. Decimal results are DECIMAL(38,s).";
+    assert!(types.contains(results), "{types}");
+
+    let rules = rules.replace('\n', " ");
+    for sentence in [
+        "A rule (a CHECK, --baseline, --candidate or --where) is one expression without \
+         aggregates.",
+        "INSERT converts a number to the type of its column only when nothing is lost; any other \
+         value must have the type of its column.",
+        "After a refused statement inside BEGIN, run ROLLBACK and begin again. In a terminal \
+         session, do so also after any refused statement that contains the letters BEGIN, in upper or lower case.",
+    ] {
+        assert!(rules.contains(sentence), "{rules}");
+    }
+    refused(
+        db,
+        "CREATE TABLE r (x BIGINT CHECK (SUM(x) > 0))",
+        ErrorCode::InvalidArgument,
+    );
+    sql(db, "INSERT INTO one VALUES (2.00)").unwrap();
+    refused(db, "INSERT INTO one VALUES (2.5)", ErrorCode::TypeMismatch);
+    refused(db, "INSERT INTO one VALUES ('2')", ErrorCode::TypeMismatch);
+}
+
+/// Only a debug build takes piped input for a terminal session.
+#[cfg(debug_assertions)]
+#[test]
+fn rollback_advice_holds_in_a_terminal_session() {
+    let temp = Temp::new("terminal");
+    said(&temp.0, "boundsdb init db");
+    said(&temp.0, "boundsdb sql db -c 'CREATE TABLE t (x BIGINT)'");
+    for refused in ["BEGIN;\nSELECT y FROM t;\n", "SELECT 1begin;\n"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_boundsdb"))
+            .args(["sql", "db"])
+            .current_dir(&temp.0)
+            .env("BOUNDSDB_TEST_TERMINAL", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = format!("{refused}SELECT x FROM t;\nROLLBACK;\nSELECT x FROM t;\n");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let errors = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            errors.contains(r#""code":"TXN_ABORTED""#),
+            "{refused}: {errors}"
+        );
+        assert_eq!(errors.lines().count(), 2, "{refused}: {errors}");
+        let said = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            said.lines().last().unwrap().contains(r#""kind":"rows""#),
+            "{refused}: {said}"
+        );
+    }
+}
+
+/// The usage lines of `help commands`, without what they explain.
+fn usage_lines() -> Vec<String> {
+    let text = help("commands");
+    let lines = text.lines().filter(|line| line.starts_with("boundsdb "));
+    lines
+        .map(|line| line.split("  ").next().unwrap().to_owned())
+        .collect()
+}
+
+/// A usage line or template with its placeholders filled in.
+fn filled(line: &str) -> String {
+    let line = line.replace("--where EXPR", "--where 'units>0'");
+    let words = line.split(' ').map(|word| {
+        let bare = word.trim_matches(['[', ']']);
+        let value = match bare {
+            "PATH" => "db",
+            "SQL" => "'SELECT units FROM usage'",
+            "T" => "usage",
+            "EXPR" => "units",
+            "ID" => "00000000000000000000000000000000",
+            "TOPIC" => "types",
+            _ => bare,
+        };
+        value.to_owned()
+    });
+    words.collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn usage_lines_and_literals_run() {
+    let temp = Temp::new("usage");
+    let lines = usage_lines();
+    assert_eq!(lines.len(), 7, "{lines:?}");
+    let (init, others) = lines.split_first().unwrap();
+    said(&temp.0, &filled(init));
+    said(
+        &temp.0,
+        "boundsdb sql db -c 'CREATE TABLE usage (units BIGINT); INSERT INTO usage VALUES (3)'",
+    );
+    for line in others {
+        // With every optional part, and with none.
+        said(&temp.0, &filled(line));
+        let short = line.split(" [").next().unwrap();
+        said(&temp.0, &filled(short));
+    }
+    let templates = help("recovery");
+    let templates: Vec<&str> = templates
+        .lines()
+        .filter_map(|line| line.strip_prefix("  "))
+        .filter(|line| line.contains(" PATH "))
+        .collect();
+    let [lookup] = templates[..] else {
+        panic!("{templates:?}");
+    };
+    let found = said(&temp.0, &filled(lookup));
+    assert!(found.contains(r#""status":"not_committed""#), "{found}");
+
+    let sentence = "Literals are written TRUE, 12, -1.50, 'text' with '' for a quote, X'07ff' and \
+                    NULL, and dates as CAST('2024-01-31' AS DATE) and CAST('2024-01-31 12:00:00' \
+                    AS TIMESTAMP).";
+    let types = help("types").replace('\n', " ");
+    assert!(types.contains(sentence), "{types}");
+    let found = said(
+        &temp.0,
+        "boundsdb sql db -c \"SELECT TRUE, 12, -1.50, 'text', 'it''s', X'07ff', NULL, \
+         CAST('2024-01-31' AS DATE), CAST('2024-01-31 12:00:00' AS TIMESTAMP) FROM usage\"",
+    );
+    let values = r#"[true,"12","-1.50","text","it's","07ff",null,"2024-01-31","2024-01-31 12:00:00.000000"]"#;
+    assert!(found.contains(values), "{found}");
+
+    let limits = help("limits").replace('\n', " ");
+    for factor in [
+        "an open needs up to about 1.35 times as much memory.",
+        "A write that drops a table and loads another at least once in one transaction needs up \
+         to about 3.1 times, and the open that replays it about 3.0 times",
+    ] {
+        assert!(limits.contains(factor), "{limits}");
+    }
+}

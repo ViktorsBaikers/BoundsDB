@@ -156,6 +156,9 @@ fn table(from: &mut Reader<'_>) -> Result<Change, Error> {
         if !bytes.is_empty() {
             return Err(damaged("bytes follow an expression"));
         }
+        if !expr.well_typed() {
+            return Err(damaged("an expression is ill-typed"));
+        }
         checks.push(Check { id, expr });
     }
     Ok(Change::CreateTable {
@@ -300,6 +303,11 @@ fn insert_rows(from: &mut Reader<'_>) -> Result<Op, Error> {
     let count = from.u32()? as usize;
     if count > MAX_BATCH || count == 0 || columns == 0 {
         return Err(damaged("a row or field count is out of range"));
+    }
+    // A stored value costs 32 bytes or more (A4), so no commit wrote more: a NULL is one byte
+    // here, and a frame of them is refused before they are held.
+    if (count * columns) as u64 > limits::MAX_STORE_BYTES / 32 {
+        return Err(damaged("more values than a store can hold"));
     }
     let mut values = Vec::new();
     for _ in 0..count {

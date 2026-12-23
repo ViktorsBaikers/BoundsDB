@@ -421,6 +421,24 @@ fn refusal_reads_no_row() {
         ("DROP TABLE main.t", ErrorCode::Unsupported, "."),
         ("DESCRIBE main.t", ErrorCode::Unsupported, "."),
         ("SHOW TABLES LIKE 'x'", ErrorCode::Unsupported, "LIKE"),
+        ("SHOW TABLES FROM main", ErrorCode::Unsupported, "FROM"),
+        ("SHOW TABLES IN main", ErrorCode::Unsupported, "IN"),
+        ("SHOW TABLES WHERE true", ErrorCode::Unsupported, "WHERE"),
+        (
+            "ALTER TABLE t RENAME TO main.n",
+            ErrorCode::Unsupported,
+            ".",
+        ),
+        (
+            "ALTER TABLE t RENAME COLUMN b TO t.n",
+            ErrorCode::Unsupported,
+            ".",
+        ),
+        (
+            "ALTER TABLE t RENAME COLUMN IF EXISTS b TO n",
+            ErrorCode::Unsupported,
+            "IF",
+        ),
         // A final `;` leaves a statement that stops short as short as before.
         ("SHOW;", ErrorCode::SyntaxError, ";"),
         ("DROP;", ErrorCode::SyntaxError, ";"),
@@ -599,5 +617,102 @@ fn name_errors_come_before_the_store_limit() {
         ),
     ] {
         assert_eq!(code(s, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn qualified_names_are_unsupported() {
+    let temp = Temp::new("qualified");
+    let database = temp.database();
+    let s = &mut database.session();
+    all(s, &[TABLE]);
+    for sql in [
+        "INSERT INTO main.t VALUES (1, 2, 3)",
+        "CREATE TABLE main.u (a BIGINT)",
+        "INSERT INTO t (t.a) VALUES (1)",
+        "INSERT INTO t (a, t.b) VALUES (1, 2)",
+        "CREATE TABLE u (main.a BIGINT)",
+        "CREATE TABLE u (a BIGINT, PRIMARY KEY (u.a))",
+        "CREATE TABLE u (a BIGINT, b BIGINT, UNIQUE (a, u.b))",
+    ] {
+        let error = s.execute(sql, &[]).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unsupported, "{sql}: {error}");
+        let span = error.span.unwrap_or_else(|| panic!("{sql}: {error}"));
+        assert_eq!(&sql[span.start as usize..span.end as usize], ".", "{sql}");
+        assert!(error.message.contains("a qualified name"), "{error}");
+    }
+    assert_eq!(database.catalog().tables.len(), 1);
+    assert_eq!(database.catalog().tables[0].rows, 0);
+}
+
+#[test]
+fn every_clause_reference_reports_schema_changed() {
+    let temp = Temp::new("clauses");
+    let database = temp.database();
+    let s = &mut database.session();
+    all(s, &[TABLE, ROW]);
+    // Column a is read by one clause of each.
+    let prepared = [
+        "SELECT COUNT(*) FROM t GROUP BY a",
+        "SELECT c FROM t ORDER BY a",
+        "SELECT COUNT(*) FROM t ORDER BY SUM(a)",
+        "SELECT c FROM t WHERE a = 1",
+        "SELECT SUM(a) FROM t",
+        "SELECT COUNT(a) FROM t",
+        "SELECT MIN(a) FROM t",
+        "SELECT MAX(a) FROM t",
+        "SELECT CASE WHEN a = 1 THEN 1 END FROM t",
+        "SELECT CASE WHEN true THEN a END FROM t",
+        "SELECT CASE WHEN false THEN 1 ELSE a END FROM t",
+        "SELECT CASE a WHEN 1 THEN 1 END FROM t",
+        "SELECT CASE 1 WHEN a THEN 1 END FROM t",
+        "EXPLAIN SELECT c FROM t WHERE a = 1",
+    ]
+    .map(|sql| (sql, prepare(s, sql)));
+    // Another column of the same type takes the name.
+    all(
+        s,
+        &[
+            "ALTER TABLE t RENAME COLUMN a TO z",
+            "ALTER TABLE t RENAME COLUMN b TO a",
+        ],
+    );
+    for (sql, prepared) in &prepared {
+        let error = refused(s, prepared);
+        assert!(error.message.contains("no longer means"), "{sql}: {error}");
+    }
+}
+
+#[test]
+fn dependent_object_action_works_as_written() {
+    let temp = Temp::new("dependent");
+    let database = temp.database();
+    let s = &mut database.session();
+    for (table, column) in [
+        ("CREATE TABLE t (a BIGINT PRIMARY KEY, b BIGINT)", "a"),
+        ("CREATE TABLE t (a BIGINT, b BIGINT CHECK (b > 0))", "b"),
+    ] {
+        all(s, &[table, "INSERT INTO t VALUES (1, 2)"]);
+        let drop_column = format!("ALTER TABLE t DROP COLUMN {column}");
+        let error = s.execute(&drop_column, &[]).unwrap_err();
+        assert_eq!(error.code, ErrorCode::DependentObject, "{error}");
+        assert_eq!(
+            error.action(),
+            "Keep the column, or make the table again without the key or CHECK that uses it, \
+             because only DROP TABLE removes those."
+        );
+        // The column stays: the table works as before.
+        assert_eq!(select(s, "SELECT * FROM t").rows, [ints(&[1, 2])]);
+        // Or the table is made again without the key or CHECK.
+        all(
+            s,
+            &[
+                "DROP TABLE t",
+                "CREATE TABLE t (a BIGINT, b BIGINT)",
+                "INSERT INTO t VALUES (1, 2)",
+                &drop_column,
+                "DROP TABLE t",
+            ],
+        );
     }
 }

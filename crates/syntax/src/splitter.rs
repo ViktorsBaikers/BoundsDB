@@ -1,4 +1,4 @@
-use boundsdb_types::{Error, limit_exceeded, limits};
+use boundsdb_types::{Error, Span, limit_exceeded, limits};
 
 /// One statement of a longer text, without its `;`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,12 +182,31 @@ impl Splitter {
             return Ok(piece);
         }
         if self.buffer.len() - self.start > limits::MAX_STATEMENT_BYTES {
-            return Err(limit_exceeded(
-                "MAX_STATEMENT_BYTES",
-                limits::MAX_STATEMENT_BYTES,
-            ));
+            return Err(self.oversized());
         }
         Ok(None)
+    }
+
+    /// The refusal of a pending statement past the limit, with the span of the
+    /// character at it. The position of the splitter stays as it is.
+    fn oversized(&self) -> Error {
+        let pending = &self.buffer[self.start..];
+        let at = pending.floor_char_boundary(limits::MAX_STATEMENT_BYTES);
+        let before = &pending[..at];
+        let start = self.offset + at as u64;
+        let width = pending[at..].chars().next().map_or(0, char::len_utf8);
+        let column = match before.rfind('\n') {
+            Some(feed) => (at - feed) as u64,
+            None => self.column + at as u64,
+        };
+        let mut error = limit_exceeded("MAX_STATEMENT_BYTES", limits::MAX_STATEMENT_BYTES);
+        error.span = Some(Span {
+            start,
+            end: start + width as u64,
+            line: self.line + before.matches('\n').count() as u64,
+            column,
+        });
+        error
     }
 }
 
@@ -218,5 +237,40 @@ mod tests {
                 .collect();
             assert_eq!(found, expected, "cut at {cut}");
         }
+    }
+
+    #[test]
+    fn oversized_statement_has_a_span() {
+        let limit = limits::MAX_STATEMENT_BYTES;
+        let first = "a;\nbb; ";
+        let long = "x\n".repeat(limit / 2) + "yz";
+        // The character at the limit, the same wherever the input is cut.
+        for cut in [0, 5, limit / 2] {
+            let mut splitter = Splitter::new();
+            splitter.push(first);
+            while splitter.next().unwrap().is_some() {}
+            splitter.push(&long[..cut]);
+            assert_eq!(splitter.next(), Ok(None));
+            splitter.push(&long[cut..]);
+            let error = splitter.next().unwrap_err();
+            assert_eq!(error.detail("limit"), Some("MAX_STATEMENT_BYTES"));
+            // The pending text starts after `bb;`, with the space before `long`.
+            let start = (first.len() - 1 + limit) as u64;
+            let expected = boundsdb_types::Span {
+                start,
+                end: start + 1,
+                line: 1 + (limit / 2) as u64,
+                column: 2,
+            };
+            assert_eq!(error.span, Some(expected), "cut at {cut}");
+        }
+        // On one line the column counts from the start of the input.
+        let mut splitter = Splitter::new();
+        splitter.push("a; ");
+        assert!(splitter.next().unwrap().is_some());
+        splitter.push(&"x".repeat(limit + 1));
+        let span = splitter.next().unwrap_err().span.unwrap();
+        let at = limit as u64 + 2;
+        assert_eq!((span.start, span.line, span.column), (at, 1, at + 1));
     }
 }

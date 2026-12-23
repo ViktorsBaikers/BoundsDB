@@ -42,6 +42,21 @@ pub trait VfsFile: Send + Sync {
 
 pub struct StdVfs;
 
+/// A file of `StdVfs`. It unlocks as it closes: a child process between fork
+/// and exec holds a duplicate of the handle, which would keep the lock.
+struct StdFile(File);
+
+impl Drop for StdFile {
+    fn drop(&mut self) {
+        // Nothing to report for a file that was never locked; closing follows.
+        let _ = self.0.unlock();
+    }
+}
+
+fn wrap(file: File) -> Box<dyn VfsFile> {
+    Box::new(StdFile(file))
+}
+
 fn read_write() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.read(true).write(true);
@@ -58,7 +73,7 @@ impl Vfs for StdVfs {
     }
 
     fn create(&self, path: &Path) -> io::Result<Box<dyn VfsFile>> {
-        Ok(Box::new(read_write().create_new(true).open(path)?))
+        Ok(wrap(read_write().create_new(true).open(path)?))
     }
 
     fn create_private(&self, path: &Path) -> io::Result<Box<dyn VfsFile>> {
@@ -66,7 +81,7 @@ impl Vfs for StdVfs {
         options.create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        Ok(Box::new(options.open(path)?))
+        Ok(wrap(options.open(path)?))
     }
 
     fn open(&self, path: &Path) -> io::Result<Box<dyn VfsFile>> {
@@ -77,7 +92,7 @@ impl Vfs for StdVfs {
                 "not a regular file",
             ));
         }
-        Ok(Box::new(read_write().open(path)?))
+        Ok(wrap(read_write().open(path)?))
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -109,15 +124,15 @@ impl Vfs for StdVfs {
     }
 }
 
-impl VfsFile for File {
+impl VfsFile for StdFile {
     fn try_lock(&self) -> Result<(), TryLockError> {
-        File::try_lock(self)
+        self.0.try_lock()
     }
 
     #[cfg(unix)]
     fn is_at(&self, path: &Path) -> io::Result<bool> {
         use std::os::unix::fs::MetadataExt;
-        let held = self.metadata()?;
+        let held = self.0.metadata()?;
         match fs::symlink_metadata(path) {
             Ok(named) => Ok((named.dev(), named.ino()) == (held.dev(), held.ino())),
             Err(e)
@@ -138,23 +153,23 @@ impl VfsFile for File {
     }
 
     fn length(&self) -> io::Result<u64> {
-        Ok(self.metadata()?.len())
+        Ok(self.0.metadata()?.len())
     }
 
     #[cfg(unix)]
     fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<()> {
-        std::os::unix::fs::FileExt::read_exact_at(self, buffer, offset)
+        std::os::unix::fs::FileExt::read_exact_at(&self.0, buffer, offset)
     }
 
     #[cfg(unix)]
     fn write_at(&self, data: &[u8], offset: u64) -> io::Result<()> {
-        std::os::unix::fs::FileExt::write_all_at(self, data, offset)
+        std::os::unix::fs::FileExt::write_all_at(&self.0, data, offset)
     }
 
     #[cfg(windows)]
     fn read_at(&self, mut buffer: &mut [u8], mut offset: u64) -> io::Result<()> {
         while !buffer.is_empty() {
-            match std::os::windows::fs::FileExt::seek_read(self, buffer, offset) {
+            match std::os::windows::fs::FileExt::seek_read(&self.0, buffer, offset) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(n) => {
                     buffer = &mut buffer[n..];
@@ -170,7 +185,7 @@ impl VfsFile for File {
     #[cfg(windows)]
     fn write_at(&self, mut data: &[u8], mut offset: u64) -> io::Result<()> {
         while !data.is_empty() {
-            match std::os::windows::fs::FileExt::seek_write(self, data, offset) {
+            match std::os::windows::fs::FileExt::seek_write(&self.0, data, offset) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => {
                     data = &data[n..];
@@ -184,16 +199,16 @@ impl VfsFile for File {
     }
 
     fn sync(&self) -> io::Result<()> {
-        self.sync_all()
+        self.0.sync_all()
     }
 
     fn truncate(&self, length: u64) -> io::Result<()> {
-        self.set_len(length)
+        self.0.set_len(length)
     }
 
     #[cfg(unix)]
     fn keep_owner_and_mode(&self, path: &Path) -> io::Result<()> {
-        keep_owner_and_mode_with(self, path, |file, uid, gid| {
+        keep_owner_and_mode_with(&self.0, path, |file, uid, gid| {
             std::os::unix::fs::fchown(file, uid, gid)
         })
     }
@@ -238,4 +253,99 @@ pub(crate) fn keep_owner_and_mode_with(file: &File, path: &Path, chown: Chown) -
     }
     // Last: a process that has given the file away may no longer set its mode.
     set(uid, None).map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::{Arc, Mutex};
+
+    use boundsdb_types::{DatabaseId, ErrorCode};
+
+    use super::*;
+    use crate::{Store, StoreLimits};
+
+    /// `StdVfs` that keeps a duplicate of every handle, as a child process
+    /// does between fork and exec.
+    #[derive(Default)]
+    struct Duplicated(Mutex<Vec<File>>, AtomicBool);
+
+    impl Duplicated {
+        fn hand_out(&self, file: File) -> io::Result<Box<dyn VfsFile>> {
+            self.0.lock().unwrap().push(file.try_clone()?);
+            Ok(wrap(file))
+        }
+    }
+
+    impl Vfs for Duplicated {
+        fn resolve(&self, path: &Path) -> io::Result<PathBuf> {
+            StdVfs.resolve(path)
+        }
+        fn create_dir(&self, path: &Path) -> io::Result<()> {
+            StdVfs.create_dir(path)
+        }
+        fn create(&self, path: &Path) -> io::Result<Box<dyn VfsFile>> {
+            self.hand_out(read_write().create_new(true).open(path)?)
+        }
+        fn create_private(&self, path: &Path) -> io::Result<Box<dyn VfsFile>> {
+            StdVfs.create_private(path)
+        }
+        fn open(&self, path: &Path) -> io::Result<Box<dyn VfsFile>> {
+            self.hand_out(read_write().open(path)?)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            StdVfs.rename(from, to)
+        }
+        fn remove(&self, path: &Path) -> io::Result<()> {
+            StdVfs.remove(path)
+        }
+        fn list(&self, path: &Path) -> io::Result<Vec<OsString>> {
+            StdVfs.list(path)
+        }
+        fn sync_dir(&self, path: &Path) -> io::Result<()> {
+            match self.1.load(SeqCst) {
+                true => Err(io::Error::other("refused")),
+                false => StdVfs.sync_dir(path),
+            }
+        }
+    }
+
+    struct Temp(PathBuf);
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn closing_unlocks_the_file_for_a_duplicate_handle() {
+        let path = std::env::temp_dir().join(format!("boundsdb-unlock-{}", std::process::id()));
+        let _cleanup = Temp(path.clone());
+        let kept = Arc::new(Duplicated::default());
+        let limits = StoreLimits::default();
+        // Another test that starts a process can hold a lock from fork to exec,
+        // which the duplicates here stand for; nothing may wait for it.
+        let open = |vfs: Arc<dyn Vfs>| Store::open(vfs, &path, limits).map(drop);
+        drop(Store::init(kept.clone(), &path, limits, DatabaseId([1; 16])).unwrap());
+        open(Arc::new(StdVfs)).expect("after init and close");
+        open(kept.clone()).expect("an open through the duplicated handles");
+        open(Arc::new(StdVfs)).expect("after a close");
+
+        // A refused open and a refused init release the lock as well.
+        fs::write(path.join("boot-0"), b"damaged").unwrap();
+        for _ in 0..2 {
+            let error = open(kept.clone()).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Corrupt, "{error}");
+        }
+        fs::remove_dir_all(&path).unwrap();
+        // It fails at the first sync, after it has locked `LOCK`.
+        kept.1.store(true, SeqCst);
+        let refused = Store::init(kept.clone(), &path, limits, DatabaseId([1; 16]));
+        assert_eq!(refused.err().map(|e| e.code), Some(ErrorCode::IoError));
+        kept.1.store(false, SeqCst);
+        let error = open(Arc::new(StdVfs)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotADatabase, "{error}");
+        assert!(!kept.0.lock().unwrap().is_empty());
+    }
 }

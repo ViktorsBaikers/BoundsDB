@@ -1,6 +1,7 @@
 use std::fmt::Write;
 
 use crate::limits::{MAX_EXPR_DEPTH, MAX_EXPR_NODES};
+use crate::value::{MAX_DECIMAL_DIGITS, pow10};
 use crate::{DataType, Error, ErrorCode, FieldId, Reader, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +58,71 @@ pub enum AggregateFunction {
     Sum,
     Min,
     Max,
+}
+
+// The type rules of A8. The binder types with them, and a `CHECK` read from a
+// file is held to them.
+
+/// The type that holds values of both.
+pub fn unify(a: DataType, b: DataType) -> Option<DataType> {
+    if a == b {
+        return Some(a);
+    }
+    if a.is_integer() && b.is_integer() {
+        return Some(DataType::HugeInt);
+    }
+    (a.is_numeric() && b.is_numeric()).then(|| decimal(a.scale().max(b.scale())))
+}
+
+fn decimal(scale: u8) -> DataType {
+    DataType::Decimal {
+        precision: MAX_DECIMAL_DIGITS,
+        scale,
+    }
+}
+
+/// Whether a `CAST` between these types is supported: it loses no digit of the
+/// scale by the types alone.
+pub fn castable(from: DataType, to: DataType) -> bool {
+    from == to
+        || (from.is_numeric() && to.is_numeric() && to.scale() >= from.scale())
+        || (from == DataType::Text && to != DataType::Bytes)
+        || (to == DataType::Text && from != DataType::Bytes)
+        || (from == DataType::Date && to == DataType::Timestamp)
+}
+
+/// The type of a literal that is not `NULL`; a `NULL` takes that of its place.
+pub fn literal_type(value: &Value) -> Option<DataType> {
+    match value {
+        &Value::Decimal { unscaled, scale } => {
+            let magnitude = unscaled.unsigned_abs();
+            let digits = (1..MAX_DECIMAL_DIGITS).find(|&d| magnitude < pow10(d) as u128);
+            let precision = digits.unwrap_or(MAX_DECIMAL_DIGITS).max(scale);
+            Some(DataType::Decimal { precision, scale })
+        }
+        other => other.data_type(),
+    }
+}
+
+/// The type of `SUM` over `argument`, and of its negation.
+pub fn sum_type(argument: DataType) -> Option<DataType> {
+    if argument.is_integer() {
+        return Some(DataType::HugeInt);
+    }
+    argument.is_numeric().then(|| decimal(argument.scale()))
+}
+
+/// The type of `a op b` for `+`, `-` and `*`; `None` unless both are numbers.
+/// The scale of a product can pass `MAX_DECIMAL_DIGITS`, which no stored type
+/// has and the binder refuses.
+pub fn arithmetic_type(op: BinaryOp, a: DataType, b: DataType) -> Option<DataType> {
+    if a.is_integer() && b.is_integer() {
+        return Some(DataType::HugeInt);
+    }
+    (a.is_numeric() && b.is_numeric()).then(|| match op {
+        BinaryOp::Multiply => decimal(a.scale() + b.scale()),
+        _ => decimal(a.scale().max(b.scale())),
+    })
 }
 
 /// A bound expression. `data_type` is the type of its result.
@@ -136,6 +202,75 @@ impl Expr {
         for child in self.children() {
             child.visit(visit);
         }
+    }
+
+    /// Whether every node is typed as the binder types it (A3). The type of a
+    /// field is for the catalog, which knows the column.
+    pub fn well_typed(&self) -> bool {
+        self.always_null().is_some()
+    }
+
+    /// Whether the node is `NULL` for every row: a `NULL`, or a `CASE`,
+    /// `COALESCE` or `NULLIF` whose results all are. `None` for an ill-typed node.
+    fn always_null(&self) -> Option<bool> {
+        let blank = self.children().into_iter().map(Expr::always_null);
+        let blank = blank.collect::<Option<Vec<bool>>>()?;
+        let own = self.data_type;
+        let boolean = own == DataType::Boolean;
+        let condition = |operand: &Expr| operand.data_type == DataType::Boolean;
+        // The operands of one group unify, unless every one of them is `NULL`.
+        let group = |operands: &[&Expr], blank: &[bool]| {
+            let mut types = operands.iter().map(|operand| operand.data_type);
+            let first = types.next();
+            let mut common = || first.and_then(|first| types.try_fold(first, unify));
+            blank.iter().all(|&null| null) || common().is_some()
+        };
+        // A node that is always `NULL` has any type; another has that of its results.
+        let chosen = |results: &[&Expr], null: bool| {
+            let mut types = results.iter().map(|result| result.data_type);
+            let first = types.next();
+            null || first.and_then(|first| types.try_fold(first, unify)) == Some(own)
+        };
+        let mut null = false;
+        let typed = match &self.kind {
+            ExprKind::Literal(value) => {
+                null = *value == Value::Null;
+                null || literal_type(value) == Some(own)
+            }
+            ExprKind::Field(_) => true,
+            ExprKind::Parameter(_) => false,
+            ExprKind::Unary(UnaryOp::Not, operand) => boolean && condition(operand),
+            ExprKind::Unary(UnaryOp::Negate, operand) => sum_type(operand.data_type) == Some(own),
+            ExprKind::Binary(op, left, right) if op.is_arithmetic() => {
+                arithmetic_type(*op, left.data_type, right.data_type) == Some(own)
+            }
+            ExprKind::Binary(BinaryOp::And | BinaryOp::Or, left, right) => {
+                boolean && condition(left) && condition(right)
+            }
+            ExprKind::Binary(..) | ExprKind::In(..) | ExprKind::Between { .. } => {
+                boolean && group(&self.children(), &blank)
+            }
+            ExprKind::Case { arms, otherwise } => {
+                // Condition and result by turns, then the `ELSE` result.
+                let results = arms.iter().map(|(_, then)| then);
+                let results: Vec<&Expr> = results.chain(otherwise.as_deref()).collect();
+                null = (0..blank.len())
+                    .filter(|&at| at % 2 == 1 || at == 2 * arms.len())
+                    .all(|at| blank[at]);
+                arms.iter().all(|(when, _)| condition(when)) && chosen(&results, null)
+            }
+            ExprKind::Coalesce(_) => {
+                null = blank.iter().all(|&null| null);
+                chosen(&self.children(), null)
+            }
+            ExprKind::NullIf(first, _) => {
+                null = blank[0];
+                group(&self.children(), &blank) && (null || first.data_type == own)
+            }
+            ExprKind::Cast(operand) => castable(operand.data_type, own),
+            ExprKind::IsNull { .. } => boolean,
+        };
+        typed.then_some(null)
     }
 
     /// The length of `encode`, without writing it.

@@ -38,7 +38,7 @@ codes! {
     UnknownTable = "UNKNOWN_TABLE", 2, "Use the name of an existing table, or create it first.";
     UnknownColumn = "UNKNOWN_COLUMN", 2, "Use a column name that the table has.";
     DuplicateName = "DUPLICATE_NAME", 2, "Choose a name that is not in use.";
-    DependentObject = "DEPENDENT_OBJECT", 2, "Drop what depends on the named object first.";
+    DependentObject = "DEPENDENT_OBJECT", 2, "Keep the column, or make the table again without the key or CHECK that uses it, because only DROP TABLE removes those.";
     TypeMismatch = "TYPE_MISMATCH", 2, "Supply a value of the declared type.";
     ConstraintViolation = "CONSTRAINT_VIOLATION", 2, "Correct the named row and submit the whole statement again.";
     ArithmeticOverflow = "ARITHMETIC_OVERFLOW", 2, "Use smaller values or a wider result type.";

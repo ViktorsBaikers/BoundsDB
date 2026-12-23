@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use boundsdb::{Database, Error, ErrorCode, Outcome, Rows, Value};
+use boundsdb::{Database, Error, ErrorCode, Outcome, Rows, Value, limits};
 
 struct Store {
     path: PathBuf,
@@ -1022,4 +1022,19 @@ fn the_edges_of_a_window_a_plan_and_a_refusal() {
     let sql = format!("SELECT {tiny} FROM usage");
     let wanted = (ErrorCode::Unsupported, tiny.to_owned());
     assert_eq!(store.refused(&sql, &[]), wanted);
+}
+
+#[test]
+fn copied_case_operand_is_named_by_the_literal_limit() {
+    let store = Store::new("operand", &["CREATE TABLE t (a BIGINT)"]);
+    let operand = format!("'{}'", "x".repeat(limits::MAX_STATEMENT_BYTES * 3 / 4));
+    let sql = format!("SELECT CASE {operand} WHEN 'y' THEN 1 WHEN 'z' THEN 2 END FROM t");
+    let error = store.try_run(&sql, &[]).unwrap_err();
+    assert_eq!(
+        error.detail("limit"),
+        Some("MAX_STATEMENT_BYTES"),
+        "{error}"
+    );
+    let span = error.span.unwrap();
+    assert_eq!(&sql[span.start as usize..span.end as usize], operand);
 }

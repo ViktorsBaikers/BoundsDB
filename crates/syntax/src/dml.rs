@@ -1,5 +1,6 @@
 use boundsdb_types::{Error, limits};
 
+use crate::alter::name;
 use crate::ast::{Insert, Name, Statement};
 use crate::cursor::Cursor;
 use crate::expr::expression;
@@ -40,9 +41,9 @@ fn in_row(mut error: Error, row: u64, at: usize, table: &Name, columns: &[Name])
 pub(crate) fn insert(c: &mut Cursor<'_>) -> Result<Insert, Error> {
     c.expect("insert")?;
     c.expect("into")?;
-    let table = c.name()?;
+    let table = name(c)?;
     let columns = match c.is("(") {
-        true => list(c, |c| c.name())?,
+        true => list(c, name)?,
         false => Vec::new(),
     };
     if ["select", "with", "default"].iter().any(|word| c.is(word)) {

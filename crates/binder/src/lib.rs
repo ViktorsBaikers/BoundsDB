@@ -58,10 +58,11 @@ pub fn bind(parsed: &Parsed, catalog: &Catalog) -> Result<Plan, Error> {
 
 #[cfg(test)]
 mod tests {
-    use boundsdb_syntax::parse_statement;
+    use boundsdb_syntax::{ast, parse_statement};
     use boundsdb_types::limits::MAX_STATEMENT_BYTES;
 
     use super::*;
+    use crate::expr::Binder;
 
     /// `CASE` with an operand of `length` bytes, which every arm copies.
     fn case(length: usize, arms: usize, then: &str, last: &str) -> String {
@@ -98,12 +99,23 @@ mod tests {
         select(case(2048, 512, "1", "")).unwrap();
         refused(select(case(2048, 512, "1", "y")));
 
-        // Refused at the copy of the second arm, before the others are made.
+        // Refused at the copy of the second arm, which names the copied operand,
+        // before the others are made: the two copies are all that was counted.
         let big = case(1_000_000, 1020, "1", "");
         let sql = format!("SELECT {big} FROM t");
-        let second = sql.match_indices("WHEN ''").nth(1).unwrap().0 + "WHEN ".len();
         let span = run(&sql, catalog).unwrap_err().span.unwrap();
-        assert_eq!(span.start, second as u64);
+        let operand = "SELECT CASE ".len() as u64;
+        assert_eq!((span.start, span.end), (operand, operand + 1_000_002));
+        let Statement::Select(query) = parse_statement(&sql).unwrap().statement else {
+            panic!("a SELECT");
+        };
+        let ast::SelectItem::Expr { expr: source, .. } = &query.items[0] else {
+            panic!("{:?}", query.from);
+        };
+        let mut literals = 0;
+        let mut binder = Binder::new(catalog.find("t").map(|t| &**t), Some("t"), &mut literals);
+        refused(binder.expression(source, None));
+        assert_eq!(literals, 2_000_000);
         refused(select(big.clone()));
         refused(run(&format!("INSERT INTO t VALUES ({big})"), catalog));
         let check = format!("CREATE TABLE u (a BIGINT CHECK ({big} = 1))");

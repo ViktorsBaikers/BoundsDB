@@ -1,0 +1,19 @@
+{"store":"closed","database":"c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1","format":"1.0","revision":"8","checkpoint_revision":"8","tables":2,"notices":[]}
+{"store":"replay","database":"4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e","format":"1.0","revision":"8","checkpoint_revision":"0","tables":2,"notices":["NOTICES_DAMAGED 0 8 0 0","FRONTIER_RECORD_DAMAGED 1 8 0 0","TAIL_DISCARDED 0 8 2769 5"]}
+{"revision":"8","catalog_version":"7"}
+{"table":"3","name":"every","rows":"3","columns":["1 b BOOLEAN null","2 s SMALLINT null","3 i INTEGER null","4 n BIGINT null","5 h HUGEINT null","6 d DECIMAL(9,2) null","7 t TEXT null","8 y BYTES null","9 day DATE null","10 at TIMESTAMP null"],"keys":[],"checks":[]}
+{"in":"every","row":["true","32767","2147483647","9223372036854775807","170141183460469231731687303715884105727","9999999.99","six","07ff","2024-02-29","2024-02-29 12:34:56.000007"]}
+{"in":"every","row":[null,null,null,null,null,null,null,null,null,null]}
+{"in":"every","row":["false","-32768","-2147483648","-9223372036854775808","-170141183460469231731687303715884105728","-9999999.99","","","0001-01-01","1969-12-31 23:59:59.999999"]}
+{"table":"4","name":"goods","rows":"3","columns":["1 shop INTEGER not null","2 code TEXT not null","4 note TEXT null","5 amount BIGINT not null","6 price DECIMAL(9,2) null"],"keys":["unique note","primary code,shop"],"checks":["(\"amount\" >= 0)","(((- \"amount\") <= 0) AND (NOT (\"amount\" < 0)))","((((\"amount\" + 2) - (1 * 1)) <> 0) OR (\"amount\" > 1000))","(CASE WHEN (\"amount\" = 0) THEN FALSE ELSE TRUE END OR (\"amount\" = 0))","(CASE WHEN (\"code\" = 'no') THEN FALSE END IS NULL)","(COALESCE(NULLIF(\"note\", ''), 'x') IN ('a', 'b', 'x'))","(NOT (\"note\" IN ('zz')))","(CAST(\"amount\" AS DECIMAL(20,1)) BETWEEN -0.5 AND 1000000.0)","(((\"amount\" NOT BETWEEN -2 AND -1) AND (\"price\" IS NOT NULL)) OR (\"price\" IS NULL))"]}
+{"in":"goods","row":["1","ab","a","5","1.50"]}
+{"in":"goods","row":["1","cd",null,"0",null]}
+{"in":"goods","row":["2","ab","b","9","2.25"]}
+{"transaction":"00000000000000000000000000000001","revision":"1"}
+{"transaction":"00000000000000000000000000000002","revision":"2"}
+{"transaction":"00000000000000000000000000000003","revision":"3"}
+{"transaction":"00000000000000000000000000000004","revision":"4"}
+{"transaction":"00000000000000000000000000000005","revision":"5"}
+{"transaction":"00000000000000000000000000000006","revision":"6"}
+{"transaction":"00000000000000000000000000000007","revision":"7"}
+{"transaction":"00000000000000000000000000000008","revision":"8"}

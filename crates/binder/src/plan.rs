@@ -1,4 +1,5 @@
 use boundsdb_catalog::{Catalog, Change};
+use boundsdb_types::expr::sum_type;
 use boundsdb_types::{
     AggregateFunction, Column, DataType, Error, ErrorCode, Expr, ExprKind, FieldId, Span, TableId,
     TransactionId, Value, limit_exceeded, limits,
@@ -64,17 +65,6 @@ pub struct Spans {
     pub order: Vec<Span>,
     pub limit: Option<Span>,
     pub offset: Option<Span>,
-}
-
-/// The type of `SUM` over `argument`.
-pub(crate) fn sum_type(argument: DataType) -> Option<DataType> {
-    if argument.is_integer() {
-        return Some(DataType::HugeInt);
-    }
-    argument.is_numeric().then(|| DataType::Decimal {
-        precision: 38,
-        scale: argument.scale(),
-    })
 }
 
 impl QueryPlan {

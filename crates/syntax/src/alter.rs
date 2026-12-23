@@ -15,7 +15,7 @@ fn other(c: &Cursor<'_>, form: &str, expected: &str) -> Error {
 }
 
 /// A name on its own: no `IF EXISTS` before it and no qualifier.
-fn name(c: &mut Cursor<'_>) -> Result<Name, Error> {
+pub(crate) fn name(c: &mut Cursor<'_>) -> Result<Name, Error> {
     if c.is("if") && c.next_is("exists") {
         return Err(c.unsupported("IF EXISTS"));
     }

@@ -973,3 +973,38 @@ fn a_read_binds_and_reads_one_root() {
         assert!(other.is_none(), "{other:?}");
     });
 }
+
+#[test]
+fn null_and_integer_expressions_load_into_decimal() {
+    let temp = Temp::new("decimal");
+    let database = temp.database(&["CREATE TABLE t (a DECIMAL(5,2))"]);
+    let mut session = database.session();
+    run(
+        &mut session,
+        "INSERT INTO t VALUES (-NULL), (1 + 1), (-(2)), (2 * 3 - NULL)",
+    );
+    let Outcome::Rows(rows) = run(&mut session, "SELECT a FROM t") else {
+        panic!("no rows");
+    };
+    let decimal = |unscaled| Value::Decimal { unscaled, scale: 2 };
+    let expected = [
+        [Value::Null],
+        [decimal(200)],
+        [decimal(-200)],
+        [Value::Null],
+    ];
+    assert_eq!(rows.rows, expected);
+    let error = refuse(&mut session, "INSERT INTO t VALUES (999 + 1)");
+    assert_eq!(error.code, ErrorCode::ArithmeticOverflow, "{error}");
+    // At scale 0 an integer differs from the column only by its type.
+    run(&mut session, "CREATE TABLE u (a DECIMAL(5,0))");
+    run(&mut session, "INSERT INTO u VALUES (1 + 1)");
+    let Outcome::Rows(rows) = run(&mut session, "SELECT a FROM u") else {
+        panic!("no rows");
+    };
+    let two = Value::Decimal {
+        unscaled: 2,
+        scale: 0,
+    };
+    assert_eq!(rows.rows, [[two]]);
+}

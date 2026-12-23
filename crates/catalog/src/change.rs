@@ -146,6 +146,13 @@ fn check_table(catalog: &Catalog, table: &Table) -> Result<(), Error> {
         if wrong {
             return Err(invalid("a CHECK names something the table does not have"));
         }
+        // The reader refuses such a file, so it must never be written.
+        if !check.expr.well_typed() {
+            return Err(refuse(
+                ErrorCode::TypeMismatch,
+                "a CHECK is ill-typed".into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -231,5 +238,66 @@ impl Catalog {
         }
         self.version += 1;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use boundsdb_types::{BinaryOp, ConstraintId, Expr, Value};
+
+    use super::*;
+    use crate::{Check, ColumnDef};
+
+    #[test]
+    fn ill_typed_check_is_refused_when_staged() {
+        let boolean = |kind| Expr::new(DataType::Boolean, kind);
+        let one = || {
+            Box::new(Expr::new(
+                DataType::BigInt,
+                ExprKind::Literal(Value::BigInt(1)),
+            ))
+        };
+        let x = || {
+            let value = Value::Text("x".into());
+            Box::new(Expr::new(DataType::Text, ExprKind::Literal(value)))
+        };
+        let yes = || Box::new(boolean(ExprKind::Literal(Value::Boolean(true))));
+        let create = |exprs: Vec<Expr>| Change::CreateTable {
+            table: Table {
+                id: TableId(1),
+                name: "t".into(),
+                next_field_id: 2,
+                columns: vec![ColumnDef {
+                    id: FieldId(1),
+                    name: "a".into(),
+                    data_type: DataType::Boolean,
+                    nullable: true,
+                }],
+                keys: Vec::new(),
+                checks: (2..)
+                    .zip(exprs)
+                    .map(|(id, expr)| Check {
+                        id: ConstraintId(id),
+                        expr,
+                    })
+                    .collect(),
+            },
+            next_row_id: 1,
+        };
+        let sound = boolean(ExprKind::Binary(BinaryOp::Equal, one(), one()));
+        // Each ill-typed one is BOOLEAN at the top and ill-typed below.
+        let mixed = boolean(ExprKind::Binary(BinaryOp::Equal, one(), x()));
+        for exprs in [
+            vec![boolean(ExprKind::NullIf(yes(), x()))],
+            vec![mixed.clone()],
+            vec![sound.clone(), mixed],
+        ] {
+            let mut catalog = Catalog::default();
+            let error = catalog.apply(&create(exprs)).unwrap_err();
+            assert_eq!(error.code, ErrorCode::TypeMismatch, "{error}");
+            assert_eq!(error.message, "a CHECK is ill-typed");
+            assert_eq!(catalog, Catalog::default());
+        }
+        Catalog::default().apply(&create(vec![sound])).unwrap();
     }
 }

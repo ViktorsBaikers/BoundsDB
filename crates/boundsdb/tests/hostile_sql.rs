@@ -384,3 +384,78 @@ fn generated_text_beyond_limits_returns_limit_exceeded() {
     let thread = std::thread::Builder::new().stack_size(2 * 1024 * 1024);
     thread.spawn(run).unwrap().join().unwrap();
 }
+
+/// Each form that the parser, the binder, the evaluator and the codec walk by
+/// recursion: what opens it, the leaf type and what closes it.
+const FORMS: [(&str, &str, &str); 17] = [
+    ("(", "units", ")"),
+    ("- ", "units", ""),
+    ("NOT ", "flag", ""),
+    ("CAST(", "units", " AS HUGEINT)"),
+    ("COALESCE(", "units", ", 1)"),
+    ("COALESCE(1, ", "units", ")"),
+    ("NULLIF(", "units", ", 1)"),
+    ("NULLIF(1, ", "units", ")"),
+    ("CASE WHEN ", "flag", " THEN true END"),
+    ("CASE WHEN true THEN ", "units", " ELSE 0 END"),
+    ("CASE WHEN false THEN 0 ELSE ", "units", " END"),
+    ("CASE ", "units", " WHEN 1 THEN 2 END"),
+    ("true IN (", "flag", ")"),
+    ("(", "flag", ") IN (true)"),
+    ("(", "flag", ") IS NULL"),
+    ("(", "flag", ") BETWEEN false AND true"),
+    ("CASE WHEN 1 BETWEEN 0 AND ", "units", " THEN 1 END"),
+];
+
+fn every_form() {
+    let temp = Temp::new("forms");
+    let path = temp.0.join("db");
+    let database = Database::init(&path).unwrap();
+    let run = |sql: &str| database.session().execute(sql, &[]).map(drop);
+    run("CREATE TABLE usage (units BIGINT, flag BOOLEAN)").unwrap();
+    run("INSERT INTO usage VALUES (1, true)").unwrap();
+    let past = |error: Error| {
+        assert_eq!(error.code, ErrorCode::LimitExceeded, "{error}");
+    };
+    for (number, (open, leaf, close)) in FORMS.into_iter().enumerate() {
+        // The deepest nesting that is accepted, and one past it.
+        let nest = |n: usize| format!("{}{leaf}{}", open.repeat(n), close.repeat(n));
+        let mut deepest = 0;
+        for n in 1..=MAX_EXPR_DEPTH {
+            match run(&format!("SELECT {} FROM usage", nest(n))) {
+                Ok(()) => deepest = n,
+                Err(error) => {
+                    past(error);
+                    break;
+                }
+            }
+        }
+        assert!(deepest >= 40, "{open}: {deepest}");
+        let text = nest(deepest);
+        run(&format!("EXPLAIN SELECT {text} FROM usage")).unwrap();
+        // The aggregate around it is one level more.
+        let less = nest(deepest - 1);
+        run(&format!("SELECT COUNT({less}) FROM usage GROUP BY {less}")).unwrap();
+        // Stored, rendered, decoded again and evaluated. Some levels less leave
+        // room for what stands around it.
+        let rule = format!("({}) IS NOT NULL OR true", nest(deepest - 4));
+        run(&format!(
+            "CREATE TABLE c{number} (units BIGINT, flag BOOLEAN, CHECK ({rule}))"
+        ))
+        .unwrap();
+        run(&format!("INSERT INTO c{number} VALUES (1, true)")).unwrap();
+        for n in [deepest + 1, 20_000] {
+            past(run(&format!("SELECT {} FROM usage", nest(n))).unwrap_err());
+        }
+    }
+    assert_eq!(database.catalog().tables.len(), 1 + FORMS.len());
+    database.close().unwrap();
+    let database = Database::open(&path).unwrap();
+    assert_eq!(database.catalog().tables.len(), 1 + FORMS.len());
+}
+
+#[test]
+fn every_recursive_form_fits_a_two_mebibyte_stack() {
+    let thread = std::thread::Builder::new().stack_size(2 * 1024 * 1024);
+    thread.spawn(every_form).unwrap().join().unwrap();
+}

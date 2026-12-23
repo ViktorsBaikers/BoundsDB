@@ -1,12 +1,13 @@
 use boundsdb_catalog::Table;
 use boundsdb_syntax::ast::{self, ExprKind as Ast, Name};
-use boundsdb_types::value::{MAX_DECIMAL_DIGITS, pow10};
+use boundsdb_types::expr::{arithmetic_type, castable, literal_type, sum_type, unify};
+use boundsdb_types::value::MAX_DECIMAL_DIGITS;
 use boundsdb_types::{
     AggregateFunction, BinaryOp, DataType, Error, ErrorCode, Expr, ExprKind, FieldId, Span,
     UnaryOp, Value, limit_exceeded, limits,
 };
 
-use crate::plan::{Aggregate, sum_type};
+use crate::plan::Aggregate;
 use crate::{at, unsupported};
 
 /// What an expression may refer to, and the bound size so far.
@@ -81,41 +82,6 @@ fn widened(data_type: DataType) -> DataType {
             scale,
         },
         t => t,
-    }
-}
-
-/// Whether a `CAST` loses nothing by its two types.
-fn castable(from: DataType, to: DataType) -> bool {
-    from == to
-        || (from.is_numeric() && to.is_numeric() && to.scale() >= from.scale())
-        || (from == DataType::Text && to != DataType::Bytes)
-        || (to == DataType::Text && from != DataType::Bytes)
-        || (from == DataType::Date && to == DataType::Timestamp)
-}
-
-/// The type that holds values of both.
-fn unify(a: DataType, b: DataType) -> Option<DataType> {
-    if a == b {
-        return Some(a);
-    }
-    if a.is_integer() && b.is_integer() {
-        return Some(DataType::HugeInt);
-    }
-    (a.is_numeric() && b.is_numeric()).then(|| DataType::Decimal {
-        precision: MAX_DECIMAL_DIGITS,
-        scale: a.scale().max(b.scale()),
-    })
-}
-
-fn literal_type(value: &Value) -> Option<DataType> {
-    match value {
-        &Value::Decimal { unscaled, scale } => {
-            let magnitude = unscaled.unsigned_abs();
-            let digits = (1..MAX_DECIMAL_DIGITS).find(|&d| magnitude < pow10(d) as u128);
-            let precision = digits.unwrap_or(MAX_DECIMAL_DIGITS).max(scale);
-            Some(DataType::Decimal { precision, scale })
-        }
-        other => other.data_type(),
     }
 }
 
@@ -411,26 +377,17 @@ impl<'a> Binder<'a> {
             unreachable!("two operands were bound");
         };
         let (a, b) = (left.data_type, right.data_type);
-        let data_type = if !op.is_arithmetic() {
-            DataType::Boolean
-        } else if a.is_integer() && b.is_integer() {
-            DataType::HugeInt
-        } else if a.is_numeric() && b.is_numeric() {
-            let scale = match op {
-                BinaryOp::Multiply => a.scale() + b.scale(),
-                _ => a.scale().max(b.scale()),
-            };
-            if scale > MAX_DECIMAL_DIGITS {
-                return Err(unsupported("a result scale above 38", span));
-            }
-            DataType::Decimal {
-                precision: MAX_DECIMAL_DIGITS,
-                scale,
-            }
+        let data_type = if op.is_arithmetic() {
+            arithmetic_type(op, a, b).ok_or_else(|| {
+                let message = format!("{a} {} {b} is not defined", op.symbol());
+                mismatch(message, span)
+            })?
         } else {
-            let message = format!("{a} {} {b} is not defined", op.symbol());
-            return Err(mismatch(message, span));
+            DataType::Boolean
         };
+        if data_type.scale() > MAX_DECIMAL_DIGITS {
+            return Err(unsupported("a result scale above 38", span));
+        }
         let kind = ExprKind::Binary(op, Box::new(left), Box::new(right));
         self.node(data_type, kind, span)
     }
@@ -485,7 +442,7 @@ impl<'a> Binder<'a> {
         let mut conditions = Vec::with_capacity(arms.len());
         for ((when, _), right) in arms.iter().zip(bound) {
             self.count(left.measure().1, when.span)?;
-            let copy = self.copy(&left, when.span)?;
+            let copy = self.copy(&left, operand.span)?;
             let kind = ExprKind::Binary(BinaryOp::Equal, Box::new(copy), Box::new(right));
             conditions.push(self.node(DataType::Boolean, kind, when.span)?);
         }

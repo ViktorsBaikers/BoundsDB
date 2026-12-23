@@ -1,6 +1,7 @@
 use boundsdb_types::value::MAX_DECIMAL_DIGITS;
 use boundsdb_types::{DataType, Error, limits};
 
+use crate::alter::name;
 use crate::ast::{ColumnDef, CreateTable, KeyDef, Name};
 use crate::cursor::Cursor;
 use crate::expr::expression;
@@ -67,7 +68,7 @@ fn key_columns(c: &mut Cursor<'_>) -> Result<Vec<Name>, Error> {
         if columns.len() == limits::MAX_KEY_COLUMNS {
             return Err(c.limit("MAX_KEY_COLUMNS", limits::MAX_KEY_COLUMNS));
         }
-        columns.push(c.name()?);
+        columns.push(name(c)?);
         if !c.eat(",") {
             c.expect(")")?;
             return Ok(columns);
@@ -117,7 +118,7 @@ fn element(c: &mut Cursor<'_>, table: &mut CreateTable) -> Result<(), Error> {
     if table.columns.len() == limits::MAX_COLUMNS {
         return Err(c.limit("MAX_COLUMNS", limits::MAX_COLUMNS));
     }
-    let name = c.name()?;
+    let column = name(c)?;
     let data_type = data_type(c)?;
     let mut nullability = None;
     loop {
@@ -130,9 +131,9 @@ fn element(c: &mut Cursor<'_>, table: &mut CreateTable) -> Result<(), Error> {
             nullability = Some(not_null);
         } else if c.eat("primary") {
             c.expect("key")?;
-            add_key(c, table, true, vec![name.clone()])?;
+            add_key(c, table, true, vec![column.clone()])?;
         } else if c.eat("unique") {
-            add_key(c, table, false, vec![name.clone()])?;
+            add_key(c, table, false, vec![column.clone()])?;
         } else if c.is("check") {
             add_check(c, table)?;
         } else if [
@@ -151,7 +152,7 @@ fn element(c: &mut Cursor<'_>, table: &mut CreateTable) -> Result<(), Error> {
         }
     }
     table.columns.push(ColumnDef {
-        name,
+        name: column,
         data_type,
         not_null: nullability == Some(true),
     });
@@ -167,7 +168,7 @@ pub(crate) fn create_table(c: &mut Cursor<'_>) -> Result<CreateTable, Error> {
         return Err(c.unsupported("IF NOT EXISTS"));
     }
     let mut table = CreateTable {
-        name: c.name()?,
+        name: name(c)?,
         columns: Vec::new(),
         keys: Vec::new(),
         checks: Vec::new(),

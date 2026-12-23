@@ -850,7 +850,10 @@ mod tests {
                 7 => boolean(ExprKind::Coalesce(vec![self.check(columns, depth - 1); 2])),
                 _ => boolean(ExprKind::NullIf(
                     Box::new(self.check(columns, depth - 1)),
-                    one(),
+                    Box::new(boolean(ExprKind::IsNull {
+                        negated: false,
+                        operand: one(),
+                    })),
                 )),
             }
         }
@@ -992,7 +995,10 @@ mod tests {
                     Err(e) if e.detail("limit") == Some("MAX_STORE_BYTES") => {
                         *done.entry("over").or_default() += 1;
                     }
-                    Err(_) => *done.entry("refused").or_default() += 1,
+                    Err(e) => {
+                        assert_ne!(e.message, "a CHECK is ill-typed", "{case}");
+                        *done.entry("refused").or_default() += 1;
+                    }
                 }
                 agrees(staged.root(), max, &case);
             }
