@@ -15,8 +15,16 @@ case $target in
 x86_64-unknown-linux-gnu | aarch64-unknown-linux-musl) ;;
 *) echo "build.sh: unsupported release target: $target" >&2 && exit 2 ;;
 esac
+rustc=${RUSTC:-rustc}
+sysroot=$("$rustc" --print sysroot)
+version=$("$rustc" -vV)
+commit=$(printf '%s\n' "$version" | sed -n 's/^commit-hash: //p')
+[ -n "$sysroot" ] && [ -n "$commit" ] ||
+    { echo "build.sh: $rustc names no sysroot or commit hash" >&2 && exit 1; }
+# With rust-src installed, rustc names the library sources by their real path.
+remap=--remap-path-prefix=$sysroot/lib/rustlib/src/rust=/rustc/$commit
 # The encoded form overrides RUSTFLAGS and every rustflags setting of a config file.
-CARGO_ENCODED_RUSTFLAGS='-Ctarget-feature=+crt-static'
+CARGO_ENCODED_RUSTFLAGS=$(printf '%s\037%s' -Ctarget-feature=+crt-static "$remap")
 export CARGO_ENCODED_RUSTFLAGS
 # No record of an earlier build may outlive a failed one, and a record must name
 # the sources compiled now: cargo alone trusts time stamps, so neither the target
@@ -36,6 +44,11 @@ artifacts=$(printf '%s\n' "$messages" | sed -n 's/.*"executable":"\([^"]*\)".*/\
 [ -n "$artifacts" ] || { echo "build.sh: $package built no executable" >&2 && exit 1; }
 space=$(printf '\001')
 printf '%s\n' "$artifacts" | while IFS= read -r artifact; do
+    # Not the sysroot alone: that of a system toolchain is /usr, which libc names too.
+    if LC_ALL=C grep -qaF -e "$sysroot/lib/rustlib" "$artifact"; then
+        echo "build.sh: $artifact names a directory of this machine: $sysroot/lib/rustlib" >&2
+        exit 1
+    fi
     # Dep-info is `artifact: source source`, with a space in a name as `\ `.
     sources=$(sed "s/\\\\ /$space/g;s/^[^ ]*: //" "$artifact.d")
     sources=$(printf '%s\n' "$sources" | tr ' \001' '\n ')
