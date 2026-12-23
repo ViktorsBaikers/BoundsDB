@@ -1,5 +1,7 @@
 //! The lexer, syntax tree, statement parsers, rule parser and splitter.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod alter;
 pub mod ast;
 mod create;

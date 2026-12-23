@@ -1,6 +1,6 @@
 //! Signals. An interrupt exits with 130, and a write past the file size limit
 //! fails as an error instead of killing the process.
-#![allow(unsafe_code)]
+#![allow(unsafe_code, reason = "signal handlers are set through the C library")]
 
 #[cfg(unix)]
 pub fn install() {

@@ -1,5 +1,7 @@
 //! Log header, frame, operation and frontier codecs and tail classification.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod classify;
 pub mod frame;
 pub mod frontier;

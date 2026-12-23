@@ -1,5 +1,7 @@
 //! Name and type resolution, the plan and comparison binding.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod compare;
 mod ddl;
 mod expr;

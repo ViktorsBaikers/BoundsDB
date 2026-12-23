@@ -1,5 +1,7 @@
 //! Expression evaluation, grouping, ordering and limits.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod aggregate;
 mod eval;
 mod sort;

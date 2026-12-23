@@ -1,5 +1,7 @@
 //! A transaction: its pinned snapshot, staged changes, constraints and commit.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod constraint;
 
 use boundsdb_catalog::Change;

@@ -5,6 +5,7 @@
 //! that the write fails with an error instead.
 
 #![deny(missing_docs)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod catalog;
 mod compare;

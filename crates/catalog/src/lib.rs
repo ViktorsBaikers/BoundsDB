@@ -1,5 +1,7 @@
 //! Table definitions and the catalog version.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod change;
 
 use std::collections::BTreeMap;
