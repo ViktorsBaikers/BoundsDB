@@ -223,18 +223,7 @@ mod tests {
 
     /// A plan with no clause but what a test sets.
     fn plan() -> QueryPlan {
-        QueryPlan {
-            table: TableId(1),
-            columns: Vec::new(),
-            filter: None,
-            group_by: Vec::new(),
-            aggregates: Vec::new(),
-            outputs: Vec::new(),
-            order: Vec::new(),
-            limit: None,
-            offset: None,
-            spans: Default::default(),
-        }
+        QueryPlan::totals(TableId(1), None, Vec::new()).unwrap()
     }
 
     fn count(rows: i128) -> Option<Expr> {

@@ -1,27 +1,14 @@
-use std::fs;
+mod common;
+
+use common::Temp;
 use std::io::{Read, Write};
-use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 
-struct Temp(PathBuf);
-
 impl Temp {
-    fn new(name: &str) -> Temp {
-        let path = std::env::temp_dir().join(format!("boundsdb-sql-{name}-{}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        Temp(path)
-    }
-
     fn store(&self) -> String {
         let db = self.0.join("db").to_str().unwrap().to_owned();
         assert_eq!(run(&["init", &db], &[]).status.code(), Some(0));
         db
-    }
-}
-
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 

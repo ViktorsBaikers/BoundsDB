@@ -1,25 +1,10 @@
-use std::fs;
-use std::path::PathBuf;
+mod common;
+
+use common::Temp;
 use std::process::{Command, Output, Stdio};
 
 const LOAD: &str = "CREATE TABLE usage (class TEXT PRIMARY KEY, units BIGINT NOT NULL);
 INSERT INTO usage (class, units) VALUES ('L', 220), ('M', 600), ('H', 180);";
-
-struct Temp(PathBuf);
-
-impl Temp {
-    fn new(name: &str) -> Temp {
-        let path = std::env::temp_dir().join(format!("boundsdb-c-{name}-{}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        Temp(path)
-    }
-}
-
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_boundsdb"))

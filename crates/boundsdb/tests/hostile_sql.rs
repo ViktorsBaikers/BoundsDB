@@ -1,6 +1,7 @@
+mod common;
+
+use common::Temp;
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::PathBuf;
 
 use boundsdb::limits::{
     MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_IDENTIFIER_BYTES, MAX_STATEMENT_BYTES, MAX_TOKENS,
@@ -9,22 +10,6 @@ use boundsdb::{Comparison, Database, Error, ErrorCode};
 
 const SEED: u64 = 0x5eed_0008;
 const INPUTS: [&str; 3] = ["baseline", "candidate", "filter"];
-
-struct Temp(PathBuf);
-
-impl Temp {
-    fn new(name: &str) -> Temp {
-        let path = std::env::temp_dir().join(format!("boundsdb-h-{name}-{}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        Temp(path)
-    }
-}
-
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 /// xorshift64.
 struct Rng(u64);

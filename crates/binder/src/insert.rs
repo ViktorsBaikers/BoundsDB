@@ -3,6 +3,7 @@ use boundsdb_syntax::ast::Insert;
 use boundsdb_types::{Error, ErrorCode, FieldId};
 
 use crate::at;
+use crate::ddl::find_column;
 use crate::expr::Binder;
 use crate::plan::InsertPlan;
 use crate::select::find_table;
@@ -11,17 +12,12 @@ pub(crate) fn bind_insert(statement: &Insert, catalog: &Catalog) -> Result<Inser
     let table = find_table(catalog, &statement.table)?;
     let mut targets: Vec<FieldId> = Vec::new();
     for name in &statement.columns {
-        let column = table.column(&name.text).ok_or_else(|| {
-            let message = format!("table {} has no column {}", table.name, name.text);
-            at(ErrorCode::UnknownColumn, message, name.span)
-                .with("table", &table.name)
-                .with("columns", &name.text)
-        })?;
-        if targets.contains(&column.id) {
+        let id = find_column(table, name)?;
+        if targets.contains(&id) {
             let message = format!("column {} is named twice", name.text);
             return Err(at(ErrorCode::InvalidArgument, message, name.span));
         }
-        targets.push(column.id);
+        targets.push(id);
     }
     if statement.columns.is_empty() {
         targets.extend(table.columns.iter().map(|column| column.id));

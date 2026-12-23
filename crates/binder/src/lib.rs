@@ -57,8 +57,10 @@ pub fn bind(parsed: &Parsed, catalog: &Catalog) -> Result<Plan, Error> {
 
 #[cfg(test)]
 mod tests {
+    use boundsdb_catalog::Change;
     use boundsdb_syntax::{ast, parse_statement};
-    use boundsdb_types::limits::MAX_STATEMENT_BYTES;
+    use boundsdb_types::TableId;
+    use boundsdb_types::limits::{MAX_STATEMENT_BYTES, MAX_TABLES};
 
     use super::*;
     use crate::expr::Binder;
@@ -80,6 +82,34 @@ mod tests {
             (error.code, error.detail("limit")),
             (ErrorCode::LimitExceeded, Some("MAX_STATEMENT_BYTES")),
             "{error}"
+        );
+    }
+
+    /// The catalog finds this limit; its refusal is placed at the table name.
+    #[test]
+    fn a_table_past_the_limit_is_refused_at_its_name() {
+        let mut catalog = Catalog::default();
+        for number in 0..MAX_TABLES {
+            let sql = format!("CREATE TABLE t{number} (a BIGINT)");
+            let Plan::Change(create) = run(&sql, &Catalog::default()).unwrap() else {
+                panic!("{sql}");
+            };
+            let Change::CreateTable {
+                mut table,
+                next_row_id,
+            } = create
+            else {
+                panic!("{sql}");
+            };
+            table.id = TableId(catalog.next_object_id());
+            let create = Change::CreateTable { table, next_row_id };
+            catalog.apply(&create).unwrap();
+        }
+        let error = run("CREATE TABLE u (a BIGINT)", &catalog).unwrap_err();
+        let span = error.span.unwrap();
+        assert_eq!(
+            (error.detail("limit"), span.start, span.end),
+            (Some("MAX_TABLES"), 13, 14)
         );
     }
 

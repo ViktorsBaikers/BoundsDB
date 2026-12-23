@@ -4,6 +4,7 @@ use boundsdb_types::{DataType, Error, limits};
 use crate::alter::name;
 use crate::ast::{ColumnDef, CreateTable, KeyDef, Name};
 use crate::cursor::Cursor;
+use crate::dml::list;
 use crate::expr::expression;
 use crate::lexer::TokenKind;
 
@@ -81,21 +82,6 @@ pub(crate) fn data_type(c: &mut Cursor<'_>) -> Result<DataType, Error> {
     Ok(DataType::Decimal { precision, scale })
 }
 
-fn key_columns(c: &mut Cursor<'_>) -> Result<Vec<Name>, Error> {
-    c.expect("(")?;
-    let mut columns = Vec::new();
-    loop {
-        if columns.len() == limits::MAX_KEY_COLUMNS {
-            return Err(c.limit("MAX_KEY_COLUMNS", limits::MAX_KEY_COLUMNS));
-        }
-        columns.push(name(c)?);
-        if !c.eat(",") {
-            c.expect(")")?;
-            return Ok(columns);
-        }
-    }
-}
-
 fn add_key(
     c: &Cursor<'_>,
     table: &mut CreateTable,
@@ -158,7 +144,7 @@ fn element(c: &mut Cursor<'_>, table: &mut CreateTable) -> Result<(), Error> {
         let primary = c.eat("primary");
         c.advance();
         refuse_nulls(c)?;
-        let columns = key_columns(c)?;
+        let columns = list(c, "MAX_KEY_COLUMNS", limits::MAX_KEY_COLUMNS, name)?;
         return add_key(c, table, primary, columns);
     }
     if table.columns.len() == limits::MAX_COLUMNS {

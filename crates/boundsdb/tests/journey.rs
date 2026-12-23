@@ -1,25 +1,12 @@
+mod common;
+
+use common::Temp;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use boundsdb::{Comparison, Database, ErrorCode, Outcome, Prepared, Session, Value};
 
 const CANDIDATE: &str = "CASE class WHEN 'L' THEN 1 WHEN 'M' THEN 2 ELSE 6 END * units";
-
-struct Temp(PathBuf);
-
-impl Temp {
-    fn new(name: &str) -> Temp {
-        let path = std::env::temp_dir().join(format!("boundsdb-l-{name}-{}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        Temp(path)
-    }
-}
-
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn load(database: &Database) {
     let mut session = database.session();

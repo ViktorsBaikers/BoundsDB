@@ -1,22 +1,7 @@
-use std::fs;
-use std::path::PathBuf;
+mod common;
+
+use common::Temp;
 use std::process::{Command, Stdio};
-
-struct Temp(PathBuf);
-
-impl Temp {
-    fn new(name: &str) -> Temp {
-        let path = std::env::temp_dir().join(format!("boundsdb-c-{name}-{}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        Temp(path)
-    }
-}
-
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 /// The output lines of a run that succeeds and reports nothing.
 fn lines(args: &[&str]) -> Vec<String> {

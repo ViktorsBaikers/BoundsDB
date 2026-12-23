@@ -5,12 +5,7 @@ use crate::{DataType, Error, ErrorCode, Value, Wide, limit_exceeded};
 /// The value as a column of `target` stores it. `INSERT` and `load` use this.
 pub fn assign(value: Value, target: DataType) -> Result<Value, Error> {
     if value.fits(target) {
-        let length = match &value {
-            Value::Text(text) => text.len(),
-            Value::Bytes(bytes) => bytes.len(),
-            _ => 0,
-        };
-        if length > MAX_VALUE_BYTES {
+        if value.heap_bytes() > MAX_VALUE_BYTES {
             return Err(limit_exceeded("MAX_VALUE_BYTES", MAX_VALUE_BYTES));
         }
         return Ok(value);

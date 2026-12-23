@@ -114,18 +114,9 @@ fn violation(table: &Table, columns: &[FieldId], constraint: u32, why: &str) -> 
     }
 }
 
-/// The length of what a value keeps in an allocation of its own.
-fn heap(value: &Value) -> u64 {
-    match value {
-        Value::Text(text) => text.len() as u64,
-        Value::Bytes(bytes) => bytes.len() as u64,
-        _ => 0,
-    }
-}
-
 /// What values cost in memory, where a NULL is as large as any other.
 fn charge<'a>(values: impl Iterator<Item = &'a Value>) -> u64 {
-    let one = |value| match heap(value) {
+    let one = |value: &Value| match value.heap_bytes() as u64 {
         0 => 32,
         length => 64 + length,
     };
@@ -143,7 +134,7 @@ fn table_charge(table: &Table) -> u64 {
         check.expr.visit(&mut |node| {
             bytes += 128;
             if let ExprKind::Literal(value) = &node.kind {
-                bytes += heap(value);
+                bytes += value.heap_bytes() as u64;
             }
         });
     }

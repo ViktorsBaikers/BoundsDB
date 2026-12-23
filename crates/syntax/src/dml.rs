@@ -6,23 +6,17 @@ use crate::cursor::Cursor;
 use crate::expr::expression;
 use crate::lexer::TokenKind;
 
-/// The items between parentheses, at most `MAX_COLUMNS`.
-fn list<T>(
-    c: &mut Cursor<'_>,
-    mut item: impl FnMut(&mut Cursor<'_>) -> Result<T, Error>,
+/// The items between parentheses, at most `max`, the limit of this `name`.
+pub(crate) fn list<'a, T>(
+    c: &mut Cursor<'a>,
+    name: &'static str,
+    max: usize,
+    item: impl FnMut(&mut Cursor<'a>) -> Result<T, Error>,
 ) -> Result<Vec<T>, Error> {
     c.expect("(")?;
-    let mut items = Vec::new();
-    loop {
-        if items.len() == limits::MAX_COLUMNS {
-            return Err(c.limit("MAX_COLUMNS", limits::MAX_COLUMNS));
-        }
-        items.push(item(c)?);
-        if !c.eat(",") {
-            c.expect(")")?;
-            return Ok(items);
-        }
-    }
+    let items = c.separated(name, max, item)?;
+    c.expect(")")?;
+    Ok(items)
 }
 
 /// Names the row of a value that could not be parsed, and its column. Without a
@@ -49,7 +43,7 @@ pub(crate) fn insert(c: &mut Cursor<'_>) -> Result<Insert, Error> {
         return Err(c.unsupported("an INSERT alias"));
     }
     let columns = match c.is("(") && !c.at_query() {
-        true => list(c, name)?,
+        true => list(c, "MAX_COLUMNS", limits::MAX_COLUMNS, name)?,
         false => Vec::new(),
     };
     if c.at_query() || ["select", "with", "default"].iter().any(|word| c.is(word)) {
@@ -60,7 +54,7 @@ pub(crate) fn insert(c: &mut Cursor<'_>) -> Result<Insert, Error> {
     loop {
         let start = c.start();
         let (number, mut at) = (rows.len() as u64 + 1, 0);
-        rows.push(list(c, |c| {
+        rows.push(list(c, "MAX_COLUMNS", limits::MAX_COLUMNS, |c| {
             let value = match c.is("default") {
                 true => Err(c.unsupported("DEFAULT")),
                 false => expression(c),

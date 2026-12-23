@@ -4,15 +4,13 @@ use std::collections::HashMap;
 
 use boundsdb_catalog::Change;
 use boundsdb_types::{Digest, Error, ErrorCode, Revision, TransactionId, limits};
+use boundsdb_wal::Op;
 use boundsdb_wal::frame::open_frame;
-use boundsdb_wal::{LOG_HEADER_BYTES, Op};
 
+use crate::open::{HEADER_END, LOG};
 use crate::root::{Root, Source};
 
 pub(crate) type Identities = HashMap<TransactionId, Revision>;
-
-const LOG: &str = "log-00000001";
-const HEADER_END: u64 = LOG_HEADER_BYTES as u64;
 
 fn damaged(why: &str) -> Error {
     Error::new(ErrorCode::Corrupt, why)

@@ -200,10 +200,7 @@ impl Value {
 
     /// An exact number at the scale of `data_type`, checked against its range.
     pub fn from_wide(number: Wide, data_type: DataType) -> Result<Value, Error> {
-        let overflow = || {
-            let message = format!("the value does not fit {data_type}");
-            Error::new(ErrorCode::ArithmeticOverflow, message)
-        };
+        let overflow = || outside(data_type);
         let number = number.to_i128().ok_or_else(overflow)?;
         Ok(match data_type {
             DataType::SmallInt => Value::SmallInt(number.try_into().map_err(|_| overflow())?),

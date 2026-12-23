@@ -1,28 +1,14 @@
 //! The commands that the help prints, run by a shell exactly as printed.
 #![cfg(unix)]
 
-use std::fs;
+mod common;
+
+use common::Temp;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use boundsdb::{Error, ErrorCode};
-
-struct Temp(PathBuf);
-
-impl Temp {
-    fn new(name: &str) -> Temp {
-        let path = std::env::temp_dir().join(format!("boundsdb-h-{name}-{}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        Temp(path)
-    }
-}
-
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn help(topic: &str) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_boundsdb"))
@@ -159,10 +145,10 @@ fn recovery_example_runs() {
 /// Every statement form that `help sql` lists, as listed, with one instance.
 const FORMS: [(&str, &str); 14] = [
     (
-        "CREATE TABLE name (column type [NOT NULL] [PRIMARY KEY] [UNIQUE] [CHECK (rule)], ...,\n  \
+        "CREATE TABLE name (column type [[NOT] NULL] [PRIMARY KEY] [UNIQUE] [CHECK (rule)], ...,\n  \
          PRIMARY KEY (columns), UNIQUE (columns), CHECK (rule))",
         "CREATE TABLE a (k BIGINT NOT NULL PRIMARY KEY, u TEXT UNIQUE CHECK (u <> ''), v BIGINT, \
-         w BIGINT, UNIQUE (k, v), CHECK (w > 0))",
+         w BIGINT NULL, UNIQUE (k, v), CHECK (w > 0))",
     ),
     (
         "ALTER TABLE name RENAME TO name",
@@ -191,10 +177,16 @@ const FORMS: [(&str, &str); 14] = [
         "BEGIN TRANSACTION ID '32 hex digits'",
         "BEGIN TRANSACTION ID '000000000000000000000000000000aa'; COMMIT",
     ),
-    ("COMMIT", "BEGIN; COMMIT"),
-    ("ROLLBACK", "BEGIN; ROLLBACK"),
     (
-        "SELECT items FROM name [WHERE condition] [GROUP BY expressions]\n  \
+        "COMMIT [TRANSACTION]",
+        "BEGIN; COMMIT; BEGIN; COMMIT TRANSACTION",
+    ),
+    (
+        "ROLLBACK [TRANSACTION]",
+        "BEGIN; ROLLBACK; BEGIN; ROLLBACK TRANSACTION",
+    ),
+    (
+        "SELECT [ALL] items FROM name [[AS] alias] [WHERE condition] [GROUP BY expressions]\n  \
          [ORDER BY expression [ASC|DESC] [NULLS FIRST|LAST], ...] [LIMIT n] [OFFSET n]",
         "SELECT *, k AS a, u b FROM b WHERE (k + 1 - 1) * 1 = k AND NOT k <> k OR k != 0 AND \
          k < 9 AND k <= 9 AND k > 0 AND k >= 0 AND k IN (1, 2) AND k NOT IN (7) AND k BETWEEN 0 \
@@ -204,6 +196,16 @@ const FORMS: [(&str, &str); 14] = [
          GROUP BY u ORDER BY u NULLS LAST",
     ),
     ("EXPLAIN SELECT ...", "EXPLAIN SELECT k FROM b"),
+];
+
+/// The forms that `help sql` names in its sentences.
+const SENTENCES: [&str; 6] = [
+    "SELECT ALL * FROM b; SELECT t.k FROM b AS t WHERE t.k > 0",
+    "SELECT ALL t.k FROM b t WHERE (t.k) = -(-t.k); SELECT b.k FROM b",
+    "SELECT CASE k WHEN 1 THEN 2 END, CASE WHEN k = 1 THEN 2 ELSE 3 END FROM b",
+    "CREATE TABLE \"Select\" (\"a\"\"b\" BIGINT); SELECT \"a\"\"b\" FROM \"Select\"",
+    "SELECT k -- to the end of the line\n FROM /* inside */ b",
+    "SELECT \"b\".\"k\" FROM b",
 ];
 
 /// Runs statements through `sql -c`; the error line of a refusal.
@@ -239,6 +241,9 @@ fn every_form_of_help_sql_runs() {
     for (form, instance) in FORMS {
         sql(db, instance).unwrap_or_else(|error| panic!("{form}: {error}"));
     }
+    for instance in SENTENCES {
+        sql(db, instance).unwrap_or_else(|error| panic!("{instance}: {error}"));
+    }
 
     // The DROP COLUMN rule of the list.
     refused(
@@ -261,9 +266,14 @@ fn every_form_of_help_sql_runs() {
     let whole = text.replace('\n', " ");
     for sentence in [
         "An item is `*` or an expression, with an optional [AS] name.",
-        "Expressions: literals, columns, + - *, = <> != < <= > >=, AND, OR, NOT, [NOT] IN (values), \
-         [NOT] BETWEEN low AND high, IS [NOT] NULL, CASE, CAST(value AS type), COALESCE, NULLIF, \
-         and in a SELECT also COUNT(*), COUNT, SUM, MIN and MAX.",
+        "Expressions: literals, columns, also as table.column, parentheses, + - *, - before a value, \
+         = <> != < <= > >=, AND, OR, NOT, [NOT] IN (values), [NOT] BETWEEN low AND high, IS [NOT] \
+         NULL, CASE, CAST(value AS type), COALESCE, NULLIF, and in a SELECT also COUNT(*), COUNT, \
+         SUM, MIN and MAX.",
+        "In table.column, table is the alias of FROM when there is one.",
+        "A name in double quotes is taken as written and may be a reserved word; write \"\" for a \
+         quote inside it.",
+        "A statement may hold `--` and `/* */` comments.",
         "NULL sorts last unless NULLS FIRST.",
     ] {
         assert!(whole.contains(sentence), "{whole}");
@@ -271,6 +281,13 @@ fn every_form_of_help_sql_runs() {
     let types = help("types").replace('\n', " ");
     let results = "Integer results are HUGEINT. Decimal results are DECIMAL(38,s).";
     assert!(types.contains(results), "{types}");
+    assert!(types.contains("DECIMAL(p) has scale 0."), "{types}");
+    sql(
+        db,
+        "CREATE TABLE d (x DECIMAL(3)); INSERT INTO d VALUES (999)",
+    )
+    .unwrap();
+    refused(db, "INSERT INTO d VALUES (0.5)", ErrorCode::TypeMismatch);
 
     let rules = rules.replace('\n', " ");
     for sentence in [
@@ -389,17 +406,17 @@ fn usage_lines_and_literals_run() {
     let found = said(&temp.0, &filled(lookup));
     assert!(found.contains(r#""status":"not_committed""#), "{found}");
 
-    let sentence = "Literals are written TRUE, 12, -1.50, 'text' with '' for a quote, X'07ff' and \
+    let sentence = "Literals are written TRUE, FALSE, 12, -1.50, 'text' with '' for a quote, X'07ff' and \
                     NULL, and dates as CAST('2024-01-31' AS DATE) and CAST('2024-01-31 12:00:00' \
                     AS TIMESTAMP).";
     let types = help("types").replace('\n', " ");
     assert!(types.contains(sentence), "{types}");
     let found = said(
         &temp.0,
-        "boundsdb sql db -c \"SELECT TRUE, 12, -1.50, 'text', 'it''s', X'07ff', NULL, \
+        "boundsdb sql db -c \"SELECT TRUE, FALSE, 12, -1.50, 'text', 'it''s', X'07ff', NULL, \
          CAST('2024-01-31' AS DATE), CAST('2024-01-31 12:00:00' AS TIMESTAMP) FROM usage\"",
     );
-    let values = r#"[true,"12","-1.50","text","it's","07ff",null,"2024-01-31","2024-01-31 12:00:00.000000"]"#;
+    let values = r#"[true,false,"12","-1.50","text","it's","07ff",null,"2024-01-31","2024-01-31 12:00:00.000000"]"#;
     assert!(found.contains(values), "{found}");
 
     let limits = help("limits").replace('\n', " ");

@@ -303,6 +303,25 @@ impl<'a> Cursor<'a> {
         Err(self.syntax(&format!("expected {}", wanted.to_uppercase())))
     }
 
+    /// Items parted by `,`, at most `max`, the limit of this `name`.
+    pub fn separated<T>(
+        &mut self,
+        name: &'static str,
+        max: usize,
+        mut item: impl FnMut(&mut Cursor<'a>) -> Result<T, Error>,
+    ) -> Result<Vec<T>, Error> {
+        let mut items = Vec::new();
+        loop {
+            if items.len() == max {
+                return Err(self.limit(name, max));
+            }
+            items.push(item(self)?);
+            if !self.eat(",") {
+                return Ok(items);
+            }
+        }
+    }
+
     /// The span of the current token.
     pub fn span(&self) -> Span {
         self.lexed.span(self.token().start, self.token().end)
@@ -333,14 +352,23 @@ impl<'a> Cursor<'a> {
     /// Refuses the current token, which the parser cannot take: as unsupported
     /// when another reader of SQL could, and else as a mistake of the text.
     pub fn syntax(&self, why: &str) -> Error {
-        let found = match self.at_end() {
+        if self.at_later() {
+            return self.unsupported(&self.found());
+        }
+        self.mistake(why)
+    }
+
+    /// The current token, as a message names it.
+    fn found(&self) -> String {
+        match self.at_end() {
             true => "the end of the text".to_string(),
             false => format!("`{}`", self.raw().chars().take(40).collect::<String>()),
-        };
-        if self.at_later() {
-            return self.unsupported(&found);
         }
-        self.here(ErrorCode::SyntaxError, format!("{why} at {found}"))
+    }
+
+    fn mistake(&self, why: &str) -> Error {
+        let message = format!("{why} at {}", self.found());
+        self.here(ErrorCode::SyntaxError, message)
     }
 
     pub fn unsupported(&self, what: &str) -> Error {
@@ -372,6 +400,10 @@ impl<'a> Cursor<'a> {
     }
 
     pub fn name(&mut self) -> Result<Name, Error> {
+        // A reserved word here is a mistake, also one that `LATER` holds (DEC-018).
+        if self.at_reserved() {
+            return Err(self.mistake("expected a name"));
+        }
         if !self.at_name() {
             return Err(self.syntax("expected a name"));
         }
@@ -457,5 +489,69 @@ mod tests {
         let error = c.parameter().unwrap_err();
         assert_eq!(error.detail("limit"), Some("MAX_PARAMETERS"));
         assert_eq!(error.span.unwrap().start, limits::MAX_PARAMETERS as u64);
+    }
+
+    #[test]
+    fn a_reserved_word_as_a_name_is_mistyped() {
+        for (sql, word) in [
+            ("CREATE TABLE union (a BIGINT)", "union"),
+            ("CREATE TABLE z (using BIGINT)", "using"),
+            ("CREATE TABLE z (except BIGINT)", "except"),
+            ("CREATE TABLE z (on BIGINT)", "on"),
+            ("SELECT i AS using FROM t", "using"),
+            ("SELECT i AS for FROM t", "for"),
+            ("SELECT t.union FROM t", "union"),
+            ("SELECT i FROM intersect", "intersect"),
+        ] {
+            let error = crate::parse_statement(sql).unwrap_err();
+            assert_eq!(error.code, ErrorCode::SyntaxError, "{sql}: {error}");
+            let span = error.span.unwrap();
+            assert_eq!(&sql[span.start as usize..span.end as usize], word, "{sql}");
+        }
+    }
+
+    /// Each list takes as many items as its limit, and refuses the next one.
+    #[test]
+    fn lists_stop_at_their_limit() {
+        use limits::{MAX_COLUMNS, MAX_KEY_COLUMNS, MAX_SELECT_ITEMS};
+        for (before, after, name, max) in [
+            ("SELECT ", " FROM t", "MAX_SELECT_ITEMS", MAX_SELECT_ITEMS),
+            (
+                "SELECT a FROM t GROUP BY ",
+                "",
+                "MAX_SELECT_ITEMS",
+                MAX_SELECT_ITEMS,
+            ),
+            (
+                "SELECT a FROM t ORDER BY ",
+                "",
+                "MAX_SELECT_ITEMS",
+                MAX_SELECT_ITEMS,
+            ),
+            (
+                "CREATE TABLE t (a BIGINT, UNIQUE (",
+                "))",
+                "MAX_KEY_COLUMNS",
+                MAX_KEY_COLUMNS,
+            ),
+            (
+                "INSERT INTO t (",
+                ") VALUES (1)",
+                "MAX_COLUMNS",
+                MAX_COLUMNS,
+            ),
+            ("INSERT INTO t VALUES (", ")", "MAX_COLUMNS", MAX_COLUMNS),
+        ] {
+            let sql = |items| format!("{before}{}{after}", vec!["a"; items].join(","));
+            crate::parse_statement(&sql(max)).unwrap();
+            let error = crate::parse_statement(&sql(max + 1)).unwrap_err();
+            let span = error.span.unwrap();
+            let past = (before.len() + 2 * max) as u64;
+            assert_eq!(
+                (error.code, error.detail("limit"), span.start, span.end),
+                (ErrorCode::LimitExceeded, Some(name), past, past + 1),
+                "{before}"
+            );
+        }
     }
 }

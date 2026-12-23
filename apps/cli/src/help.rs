@@ -53,7 +53,7 @@ An example, which makes the database `shop` in the current directory:
 
 const SQL: &str = "Statements end with `;`, which the last one may leave out. A write outside BEGIN
 commits on success.
-CREATE TABLE name (column type [NOT NULL] [PRIMARY KEY] [UNIQUE] [CHECK (rule)], ...,
+CREATE TABLE name (column type [[NOT] NULL] [PRIMARY KEY] [UNIQUE] [CHECK (rule)], ...,
   PRIMARY KEY (columns), UNIQUE (columns), CHECK (rule))
 ALTER TABLE name RENAME TO name
 ALTER TABLE name RENAME COLUMN column TO name
@@ -64,27 +64,32 @@ DESCRIBE name
 INSERT INTO name [(columns)] VALUES (values), ...
 BEGIN [TRANSACTION]
 BEGIN TRANSACTION ID '32 hex digits'
-COMMIT
-ROLLBACK
-SELECT items FROM name [WHERE condition] [GROUP BY expressions]
+COMMIT [TRANSACTION]
+ROLLBACK [TRANSACTION]
+SELECT [ALL] items FROM name [[AS] alias] [WHERE condition] [GROUP BY expressions]
   [ORDER BY expression [ASC|DESC] [NULLS FIRST|LAST], ...] [LIMIT n] [OFFSET n]
 EXPLAIN SELECT ...
 An item is `*` or an expression, with an optional [AS] name.
-Expressions: literals, columns, + - *, = <> != < <= > >=, AND, OR, NOT, [NOT] IN (values),
-[NOT] BETWEEN low AND high, IS [NOT] NULL, CASE, CAST(value AS type), COALESCE, NULLIF, and in a
-SELECT also COUNT(*), COUNT, SUM, MIN and MAX.
+Expressions: literals, columns, also as table.column, parentheses, + - *, - before a value,
+= <> != < <= > >=, AND, OR, NOT, [NOT] IN (values), [NOT] BETWEEN low AND high, IS [NOT] NULL,
+CASE, CAST(value AS type), COALESCE, NULLIF, and in a SELECT also COUNT(*), COUNT, SUM, MIN and
+MAX.
+In table.column, table is the alias of FROM when there is one.
 A rule (a CHECK, --baseline, --candidate or --where) is one expression without aggregates.
 INSERT converts a number to the type of its column only when nothing is lost; any other value
 must have the type of its column.
 After a refused statement inside BEGIN, run ROLLBACK and begin again.
 In a terminal session, do so also after any refused statement that contains the letters BEGIN, in
 upper or lower case.
+A name in double quotes is taken as written and may be a reserved word; write \"\" for a quote
+inside it.
+A statement may hold `--` and `/* */` comments.
 Unquoted names fold to lower case. NULL sorts last unless NULLS FIRST. Anything else is refused.";
 
 const TYPES: &str = "BOOLEAN, SMALLINT, INTEGER, BIGINT, HUGEINT, DECIMAL(p,s) with p up to 38,
-TEXT, BYTES, DATE, TIMESTAMP.
-Literals are written TRUE, 12, -1.50, 'text' with '' for a quote, X'07ff' and NULL, and dates as
-CAST('2024-01-31' AS DATE) and CAST('2024-01-31 12:00:00' AS TIMESTAMP).
+TEXT, BYTES, DATE, TIMESTAMP. DECIMAL(p) has scale 0.
+Literals are written TRUE, FALSE, 12, -1.50, 'text' with '' for a quote, X'07ff' and NULL, and
+dates as CAST('2024-01-31' AS DATE) and CAST('2024-01-31 12:00:00' AS TIMESTAMP).
 Integer results are HUGEINT. Decimal results are DECIMAL(38,s). Overflow is an error.";
 
 const RECOVERY: &str =

@@ -16,13 +16,13 @@ fn at_named_join(c: &Cursor<'_>) -> bool {
 fn at_later_form(c: &Cursor<'_>) -> bool {
     c.follows(&["as", "of", "snapshot"])
         || at_named_join(c)
-        || match c.is("window") || c.is("fetch") {
-            true => {
-                c.is("window") && c.name_at(1) && c.ahead_is(2, "as")
-                    || c.is("fetch") && (c.next_is("first") || c.next_is("next"))
-            }
+        || if c.is("window") {
+            c.name_at(1) && c.ahead_is(2, "as")
+        } else if c.is("fetch") {
+            c.next_is("first") || c.next_is("next")
+        } else {
             // No alias has a value after it: `i COLLATE "C"`.
-            false => c.at_later_word() && c.value_at(1),
+            c.at_later_word() && c.value_at(1)
         }
 }
 
@@ -54,26 +54,16 @@ fn alias(c: &mut Cursor<'_>) -> Result<Option<Name>, Error> {
     Ok(None)
 }
 
-fn items(c: &mut Cursor<'_>) -> Result<Vec<SelectItem>, Error> {
-    let mut items = Vec::new();
-    loop {
-        if items.len() == limits::MAX_SELECT_ITEMS {
-            return Err(c.limit("MAX_SELECT_ITEMS", limits::MAX_SELECT_ITEMS));
-        }
-        let span = c.span();
-        items.push(if c.eat("*") {
-            SelectItem::Wildcard(span)
-        } else {
-            let expr = expression(c)?;
-            SelectItem::Expr {
-                expr,
-                alias: alias(c)?,
-            }
-        });
-        if !c.eat(",") {
-            return Ok(items);
-        }
+fn select_item(c: &mut Cursor<'_>) -> Result<SelectItem, Error> {
+    let span = c.span();
+    if c.eat("*") {
+        return Ok(SelectItem::Wildcard(span));
     }
+    let expr = expression(c)?;
+    Ok(SelectItem::Expr {
+        expr,
+        alias: alias(c)?,
+    })
 }
 
 pub(crate) fn select(c: &mut Cursor<'_>) -> Result<Select, Error> {
@@ -82,7 +72,7 @@ pub(crate) fn select(c: &mut Cursor<'_>) -> Result<Select, Error> {
         return Err(c.unsupported("DISTINCT"));
     }
     c.eat("all");
-    let items = items(c)?;
+    let items = c.separated("MAX_SELECT_ITEMS", limits::MAX_SELECT_ITEMS, select_item)?;
     if c.is("into") && c.value_at(1) {
         return Err(c.unsupported("SELECT INTO"));
     }
@@ -144,7 +134,7 @@ pub(crate) fn select(c: &mut Cursor<'_>) -> Result<Select, Error> {
     let order_by = match c.eat("order") {
         true => {
             c.expect("by")?;
-            keys(c, order_item)?
+            c.separated("MAX_SELECT_ITEMS", limits::MAX_SELECT_ITEMS, order_item)?
         }
         false => Vec::new(),
     };
@@ -195,23 +185,6 @@ fn order_item(c: &mut Cursor<'_>) -> Result<OrderItem, Error> {
     })
 }
 
-/// The keys of `ORDER BY` or `GROUP BY`, at most `MAX_SELECT_ITEMS`.
-fn keys<T>(
-    c: &mut Cursor<'_>,
-    key: fn(&mut Cursor<'_>) -> Result<T, Error>,
-) -> Result<Vec<T>, Error> {
-    let mut keys = Vec::new();
-    loop {
-        if keys.len() == limits::MAX_SELECT_ITEMS {
-            return Err(c.limit("MAX_SELECT_ITEMS", limits::MAX_SELECT_ITEMS));
-        }
-        keys.push(key(c)?);
-        if !c.eat(",") {
-            return Ok(keys);
-        }
-    }
-}
-
 fn nulls(c: &mut Cursor<'_>) -> Result<bool, Error> {
     c.expect("nulls")?;
     if c.eat("first") {
@@ -227,7 +200,7 @@ fn group_by(c: &mut Cursor<'_>) -> Result<Vec<Expr>, Error> {
     if c.is("all") || c.is("distinct") || c.follows(&["(", ")"]) {
         return Err(c.unsupported("this GROUP BY form"));
     }
-    keys(c, expression)
+    c.separated("MAX_SELECT_ITEMS", limits::MAX_SELECT_ITEMS, expression)
 }
 
 fn limit(c: &mut Cursor<'_>) -> Result<Expr, Error> {

@@ -1,25 +1,12 @@
-use std::fs;
-use std::path::PathBuf;
+mod common;
+
+use common::Temp;
 
 use boundsdb::{Database, Error, ErrorCode, Outcome, Prepared, Rows, Session, Value};
 
-struct Temp(PathBuf);
-
 impl Temp {
-    fn new(name: &str) -> Temp {
-        let path = std::env::temp_dir().join(format!("boundsdb-s-{name}-{}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        Temp(path)
-    }
-
     fn database(&self) -> Database {
         Database::init(&self.0.join("db")).unwrap()
-    }
-}
-
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -385,6 +372,36 @@ fn refusal_reads_no_row() {
             "c",
         ),
         ("ALTER TABLE t RENAME TO t", ErrorCode::DuplicateName, "t"),
+        (
+            "CREATE TABLE u (i BIGINT PRIMARY KEY, j BIGINT PRIMARY KEY)",
+            ErrorCode::InvalidArgument,
+            "j",
+        ),
+        (
+            "CREATE TABLE u (i BIGINT PRIMARY KEY, j BIGINT, PRIMARY KEY (j, i))",
+            ErrorCode::InvalidArgument,
+            "j, i",
+        ),
+        (
+            "CREATE TABLE u (i BIGINT, UNIQUE (i, i))",
+            ErrorCode::InvalidArgument,
+            "i",
+        ),
+        (
+            "CREATE TABLE u (CHECK (true))",
+            ErrorCode::InvalidArgument,
+            "u",
+        ),
+        (
+            "CREATE TABLE u (i BIGINT, CHECK (no > 0))",
+            ErrorCode::UnknownColumn,
+            "no",
+        ),
+        (
+            "INSERT INTO t (b, no) VALUES (1, 2)",
+            ErrorCode::UnknownColumn,
+            "no",
+        ),
         (
             "ALTER TABLE t ADD COLUMN d BIGINT",
             ErrorCode::Unsupported,

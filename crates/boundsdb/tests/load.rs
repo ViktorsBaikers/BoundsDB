@@ -1,5 +1,7 @@
+mod common;
+
+use common::Temp;
 use std::cell::Cell;
-use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -15,16 +17,7 @@ const COLUMNS: [&str; 4] = ["a", "b", "c", "d"];
 
 type Load<'a> = &'a dyn Fn(&mut Session<'_>) -> Result<Outcome, Error>;
 
-struct Temp(PathBuf);
-
 impl Temp {
-    fn new(name: &str) -> Temp {
-        let path =
-            std::env::temp_dir().join(format!("boundsdb-load-{name}-{}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        Temp(path)
-    }
-
     fn path(&self) -> PathBuf {
         self.0.join("db")
     }
@@ -44,30 +37,10 @@ impl Temp {
     fn reopen(&self, database: Database) -> Database {
         let before = state(&database);
         drop(database);
-        let database = open(&self.path());
+        let database = Database::open(&self.path()).unwrap();
         assert_eq!(state(&database), before, "after reopen");
         database
     }
-}
-
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Opens a database that was just dropped. The process that another test
-/// starts holds its lock from fork to exec, so it can stay taken for a moment.
-fn open(path: &Path) -> Database {
-    for _ in 0..500 {
-        match Database::open(path) {
-            Err(error) if error.code == ErrorCode::DbBusy => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            opened => return opened.unwrap(),
-        }
-    }
-    panic!("{} stays locked", path.display());
 }
 
 fn run(session: &mut Session<'_>, sql: &str) -> Outcome {
@@ -865,7 +838,7 @@ fn every_transaction_state_row() {
     // open or failed, process death before COMMIT.
     drop(database);
     die_inside_transactions(&temp.path());
-    let database = open(&temp.path());
+    let database = Database::open(&temp.path()).unwrap();
     assert_eq!(state(&database), (6, numbers(&[1, 2, 3, 4])));
 
     // idle, BEGIN with a committed identity: no statement runs.
