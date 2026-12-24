@@ -4,14 +4,20 @@
 use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
 use std::sync::{Arc, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use boundsdb_types::{Digest, Error, ErrorCode, Revision, TransactionId, limit_exceeded};
-use boundsdb_wal::{Frame, Frontier, frame::FRAME_TRAILER_BYTES};
+use boundsdb_wal::{Frame, Frontier, HistoryOp, Op, Stamp, frame::FRAME_TRAILER_BYTES};
 
-use crate::open::{FRONTIER, HEADER_END, LOG, space_advice};
-use crate::replay::Identities;
-use crate::vfs::moved;
-use crate::{Staged, Store, Vfs, VfsFile};
+use crate::boot::Boot;
+use crate::open::{
+    BOOT, FRONTIER, HEADER_END, LOG, TMP_BOOT, remove_if_there, space_advice, sync_dir, write_error,
+};
+use crate::replay::{Identities, apply};
+use crate::root::Source;
+use crate::settled::PLACE;
+use crate::vfs::{keep_owner_and_mode, moved};
+use crate::{Root, Staged, Store, Vfs, VfsFile, fence};
 
 /// What the next commit builds on. Guarded by the writer mutex.
 pub(crate) struct Writer {
@@ -37,6 +43,10 @@ pub(crate) struct Writer {
     pub in_place: bool,
     /// Writes stopped, but the log was cut back to its committed end and synced.
     pub cut_back: bool,
+    /// Whether the store is of format 1.1: then a boot slot on disk is.
+    pub history: bool,
+    /// The boot slots, each at its index.
+    pub boots: [Boot; 2],
 }
 
 const RETRY: &str = "reopen, look up the identity, and retry only what is not committed";
@@ -121,7 +131,8 @@ impl Store {
             return Err(duplicate_transaction(id, revision));
         }
         let current = self.root();
-        if staged.base() != current.revision() {
+        // A maintenance frame changes nothing that a session read.
+        if staged.base() < current.last_transaction() {
             let message = format!(
                 "another session committed revision {} after this one began at {}",
                 current.revision(),
@@ -134,12 +145,31 @@ impl Store {
         if current.revision().0 >= self.limits.max_commits {
             return Err(limit_exceeded("MAX_COMMITS", self.limits.max_commits));
         }
-        let (mut root, ops) = staged.into_parts();
-        root.revision = Revision(current.revision().0 + 1);
+        let revision = Revision(current.revision().0 + 1);
+        let time = micros(self.vfs.now()).max(current.last_time());
+        // The next state, made before the first write and as a replay makes it.
+        let mut ops = staged.into_ops();
+        let mut root = Root::clone(&current);
+        root.draft = true;
+        for op in &ops {
+            apply(&mut root, op.clone(), Source::Net)?;
+        }
+        root.finish()?;
+        let fences = fence::affected(&current, &ops)?;
+        if !fences.is_empty() {
+            let op = Op::History(HistoryOp::FenceGrants(fences));
+            apply(&mut root, op.clone(), Source::Net)?;
+            ops.push(op);
+        }
+        root.seal(revision, id, Some(time), false);
         let frame = Frame {
             transaction: id,
-            revision: root.revision,
+            revision,
             catalog_version: root.catalog().version(),
+            stamp: Some(Stamp {
+                maintenance: false,
+                commit_time: time,
+            }),
             ops,
         };
         let (bytes, digest) = boundsdb_wal::encode(&frame, writer.digest)?;
@@ -154,8 +184,9 @@ impl Store {
         let record = Frontier {
             database_id: self.database_id,
             sequence,
-            revision: root.revision,
+            revision,
             log_end: end,
+            log_segment: 1,
             frame_digest: digest,
         };
 
@@ -182,6 +213,7 @@ impl Store {
             let message = format!("{REPLACED}; this transaction was not committed");
             return Err(Error::new(ErrorCode::Corrupt, message).with("file", LOG));
         }
+        self.activate(&mut writer)?;
 
         // Any failure from here stops writes until the next open.
         writer.read_only = true;
@@ -204,7 +236,6 @@ impl Store {
             .map_err(|e| uncertain("write the frontier", e))?;
         slot.sync().map_err(|e| uncertain("sync the frontier", e))?;
 
-        let revision = root.revision;
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(root);
         writer.identities.insert(id, revision);
         writer.log_end = end;
@@ -216,6 +247,47 @@ impl Store {
         writer.uncertain = None;
         Ok(revision)
     }
+
+    /// Turns a 1.0 store into 1.1 before the first file that a 1.0 build would misread
+    /// changes: both boot slots, the older first, then one sync of the directory.
+    pub(crate) fn activate(&self, writer: &mut Writer) -> Result<(), Error> {
+        if writer.history {
+            return Ok(());
+        }
+        // A stop from here on leaves a 1.1 store with the facts it had, or one slot of each.
+        writer.read_only = true;
+        let vfs = &*self.vfs;
+        let temporary = self.dir.join(TMP_BOOT);
+        let newest = (writer.generation % 2) as usize;
+        for index in [1 - newest, newest] {
+            writer.boots[index].history = true;
+            let path = self.dir.join(BOOT[index]);
+            let bytes = writer.boots[index].encode();
+            remove_if_there(vfs, &temporary)
+                .and_then(|()| vfs.create_private(&temporary))
+                .and_then(|file| {
+                    keep_owner_and_mode(vfs, &*file, &path)?;
+                    file.write_at(&bytes, 0)?;
+                    file.sync()
+                })
+                .and_then(|()| vfs.rename(&temporary, &path))
+                .map_err(|error| write_error(format!("replace {}", path.display()), error))?;
+        }
+        sync_dir(vfs, &self.dir)?;
+        writer.history = true;
+        writer
+            .wrote
+            .extend([BOOT[0], BOOT[1], PLACE].map(String::from));
+        writer.read_only = false;
+        self.upgraded();
+        Ok(())
+    }
+}
+
+/// Microseconds from 1970-01-01.
+pub(crate) fn micros(time: SystemTime) -> u64 {
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    u64::try_from(since.as_micros()).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -267,6 +339,8 @@ mod tests {
                     name: "a".into(),
                     data_type: DataType::BigInt,
                     nullable: false,
+                    default: None,
+                    missing: None,
                 }],
                 keys: vec![Key {
                     id: ConstraintId(2),
@@ -637,6 +711,8 @@ mod tests {
                 name: format!("c{n}"),
                 data_type,
                 nullable: true,
+                default: None,
+                missing: None,
             })
             .collect();
         let keys = (1..=keys)
@@ -696,15 +772,17 @@ mod tests {
         let error = result.unwrap_err();
         assert_eq!(
             (error.code, error.detail("limit"), error.row),
-            (ErrorCode::LimitExceeded, Some("MAX_STORE_BYTES"), Some(row)),
+            (ErrorCode::LimitExceeded, Some("MAX_HELD_BYTES"), Some(row)),
             "{error}"
         );
     }
 
-    fn corrupt(disk: &Sim, max: u64) {
-        let error = within(disk, max, false).err().expect("above the limit");
-        assert_eq!(error.code, ErrorCode::Corrupt, "{error}");
-        assert!(error.message.contains("MAX_STORE_BYTES"), "{error}");
+    /// A store above a lowered limit opens, and only what adds to it is refused.
+    fn above(disk: &Sim, max: u64) {
+        let store = within(disk, max, false).unwrap();
+        assert!(store.root().bytes() > max);
+        let id = store.root().catalog().next_object_id();
+        full(&store, table(id, 1, DataType::BigInt, 0));
     }
 
     /// A change of the catalog that the limit refuses, which leaves the revision as it was.
@@ -713,7 +791,7 @@ mod tests {
         let error = write(store, Some(change), 1, &[]).unwrap_err();
         assert_eq!(
             (error.code, error.detail("limit")),
-            (ErrorCode::LimitExceeded, Some("MAX_STORE_BYTES")),
+            (ErrorCode::LimitExceeded, Some("MAX_HELD_BYTES")),
             "{error}"
         );
         assert_eq!(store.root().revision(), before);
@@ -732,7 +810,7 @@ mod tests {
         write(&store, None, 1, rows).unwrap();
         drop(store);
         assert_eq!(within(&disk, max, false).unwrap().root().bytes(), max);
-        corrupt(&disk, max - 1);
+        above(&disk, max - 1);
     }
 
     /// Table `id` of one BIGINT column with `checks`, whose IDs follow its own.
@@ -778,7 +856,8 @@ mod tests {
         let store = within(&disk, max, false).unwrap();
         assert_eq!(store.root().bytes(), max);
         over(write(&store, None, 1, &rows[..1]), 1);
-        corrupt(&disk, max - 1);
+        drop(store);
+        above(&disk, max - 1);
 
         // 64 keys over one TEXT column: each entry holds its own copy.
         let text = |n: u32| vec![Value::Text(format!("{n:0>100}"))];
@@ -842,18 +921,24 @@ mod tests {
         exact(staged.root());
         store.commit(TransactionId([9; 16]), staged).unwrap();
         drop(store);
+        // An open fills the blocks, so two of the three are no longer held.
         let store = within(&disk, max, false).unwrap();
-        assert_eq!(store.root().bytes(), max);
-        exact(&store.root());
-        drop(store);
-        corrupt(&disk, max - 1);
+        assert_eq!(store.root().bytes(), max - 2 * block(1));
+        let blocks = store.root().blocks(TableId(1));
+        assert_eq!(blocks.len(), 1);
+        assert_eq!((blocks[0].len(), blocks[0].values.capacity()), (3, 3));
 
         // Each row fits its frame: only the sum over the log passes the limit.
         let row = |n| vec![Value::BigInt(n), Value::BigInt(n)];
         let max = entry(2, 0) + 2 * (block(2) + 64);
         let (disk, store) = created(max, table(1, 2, DataType::BigInt, 0));
         write(&store, None, 1, &[row(1)]).unwrap();
-        fills(disk, store, max, &[row(2)]);
+        write(&store, None, 1, &[row(2)]).unwrap();
+        assert_eq!(store.root().bytes(), max);
+        drop(store);
+        let store = within(&disk, max, false).unwrap();
+        assert_eq!(store.root().bytes(), max - block(2));
+        over(write(&store, None, 1, &[row(3)]), 1);
 
         // Dropping a column frees its entry and nothing of the rows, which keep its values.
         let max = entry(2, 0) + block(2) + 2 * 64;
@@ -889,8 +974,8 @@ mod tests {
         staged.change(Change::DropTable(TableId(1))).unwrap();
         store.commit(TransactionId([9; 16]), staged).unwrap();
         drop(store);
-        within(&disk, max, false).unwrap();
-        corrupt(&disk, max - 1);
+        // Only the net changes are stored, so no open holds the rows.
+        assert_eq!(within(&disk, max - 1, false).unwrap().root().bytes(), 0);
 
         // Without a row: CHECKs of the largest number of nodes.
         let leaf = Expr::new(DataType::BigInt, ExprKind::Literal(Value::BigInt(1)));
@@ -904,7 +989,7 @@ mod tests {
         full(&store, checked(7, &two));
         drop(store);
         assert_eq!(within(&disk, max, false).unwrap().root().bytes(), max);
-        corrupt(&disk, max - 1);
+        above(&disk, max - 1);
 
         // A literal of a CHECK counts its length.
         let literal = |length| {
@@ -1090,6 +1175,8 @@ mod tests {
                     name: format!("c{n}"),
                     data_type: types[self.below(3)],
                     nullable: self.below(3) != 0,
+                    default: None,
+                    missing: None,
                 })
                 .collect();
             let mut id = next_object_id;
@@ -1145,7 +1232,7 @@ mod tests {
             let max = if seed % 2 == 0 {
                 9_000
             } else {
-                limits::MAX_STORE_BYTES
+                limits::MAX_HELD_BYTES
             };
             let disk = Sim::new();
             let mut store = within(&disk, max, true).unwrap();
@@ -1216,7 +1303,7 @@ mod tests {
                 };
                 match result {
                     Ok(()) => *done.entry(what).or_default() += 1,
-                    Err(e) if e.detail("limit") == Some("MAX_STORE_BYTES") => {
+                    Err(e) if e.detail("limit") == Some("MAX_HELD_BYTES") => {
                         *done.entry("over").or_default() += 1;
                     }
                     Err(e) => {
@@ -1232,17 +1319,17 @@ mod tests {
 
         // One statement that fills more than one row block.
         let disk = Sim::new();
-        let store = within(&disk, limits::MAX_STORE_BYTES, true).unwrap();
+        let store = within(&disk, limits::MAX_HELD_BYTES, true).unwrap();
         let create = table(1, 1, DataType::BigInt, 0);
         let rows = vec![vec![Value::Null]; boundsdb_wal::MAX_BATCH + 1];
         write(&store, Some(create), 1, &rows).unwrap();
         assert_eq!(store.root().blocks(TableId(1)).len(), 2);
-        agrees(&store.root(), limits::MAX_STORE_BYTES, "two blocks");
+        agrees(&store.root(), limits::MAX_HELD_BYTES, "two blocks");
         drop(store);
-        let store = within(&disk, limits::MAX_STORE_BYTES, false).unwrap();
+        let store = within(&disk, limits::MAX_HELD_BYTES, false).unwrap();
         agrees(
             &store.root(),
-            limits::MAX_STORE_BYTES,
+            limits::MAX_HELD_BYTES,
             "two blocks, reopened",
         );
     }

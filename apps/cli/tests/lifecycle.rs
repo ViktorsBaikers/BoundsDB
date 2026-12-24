@@ -320,17 +320,23 @@ fn newer_format_and_unknown_feature_are_named() {
     succeeds("init", &temp.0);
     let boot = temp.0.join("boot-1");
     let original = fs::read(&boot).unwrap();
-    for (at, found) in [
-        (8, "2.0"),
-        (10, "1.1"),
-        (12, "1.0 with required features 0x00000001"),
+    for (at, value, found) in [
+        (8, 2, "2.0"),
+        (10, 2, "1.2"),
+        (12, 2, "1.0 with required features 0x00000002"),
     ] {
-        patch(&boot, at, original[at] + 1);
+        patch(&boot, at, value);
         let before = snapshot(&temp.0);
         let error = refuses("doctor", &temp.0, 5, "UNSUPPORTED_FORMAT");
         assert!(error.contains(&format!("\"found\":\"{found}\"")), "{error}");
-        assert!(error.contains("\"supported\":\"1.0\""), "{error}");
+        assert!(error.contains("\"supported\":\"1.1\""), "{error}");
         assert_eq!(snapshot(&temp.0), before);
+        fs::write(&boot, &original).unwrap();
+    }
+    // Minor 1 and feature bit 1 occur only together.
+    for at in [10, 12] {
+        patch(&boot, at, 1);
+        assert!(refuses("doctor", &temp.0, 5, "CORRUPT").contains("boot-1"));
         fs::write(&boot, &original).unwrap();
     }
     patch(&boot, 15, 0x80);

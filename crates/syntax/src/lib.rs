@@ -7,11 +7,16 @@ pub mod ast;
 mod create;
 mod cursor;
 mod dml;
+mod evolve;
 mod expr;
+mod index;
 mod lexer;
 mod rule;
 mod select;
+mod snapshot;
 mod splitter;
+mod update;
+mod view;
 
 use boundsdb_types::{Error, Span};
 pub use rule::parse_rule;
@@ -22,7 +27,7 @@ use cursor::Cursor;
 use lexer::TokenKind;
 
 /// Statements that other positions own; they are refused, never misread.
-const UNSUPPORTED: [&str; 43] = [
+const UNSUPPORTED: [&str; 41] = [
     "abort",
     "analyze",
     "attach",
@@ -34,7 +39,6 @@ const UNSUPPORTED: [&str; 43] = [
     "copy",
     "deallocate",
     "declare",
-    "delete",
     "detach",
     "discard",
     "do",
@@ -63,7 +67,6 @@ const UNSUPPORTED: [&str; 43] = [
     "start",
     "truncate",
     "unlisten",
-    "update",
     "upsert",
     "use",
 ];
@@ -111,17 +114,36 @@ pub fn parse_statement(text: &str) -> Result<Parsed, Error> {
     } else if c.is("explain") {
         select::explain(c)?
     } else if c.is("create") {
-        Statement::CreateTable(create::create_table(c)?)
+        if c.next_is("index") || c.next_is("unique") && c.ahead_is(2, "index") {
+            index::create(c)?
+        } else if c.next_is("view") {
+            view::create(c)?
+        } else {
+            Statement::CreateTable(create::create_table(c)?)
+        }
     } else if c.is("alter") {
         alter::alter(c)?
     } else if c.is("drop") {
-        alter::drop_table(c)?
+        if c.next_is("index") {
+            index::drop(c)?
+        } else if c.next_is("view") {
+            view::drop(c)?
+        } else {
+            alter::drop_table(c)?
+        }
     } else if c.is("show") {
-        alter::show(c)?
+        match c.next_is("snapshots") {
+            true => snapshot::show(c)?,
+            false => alter::show(c)?,
+        }
     } else if c.is("describe") {
         alter::describe(c)?
     } else if c.is("insert") {
         Statement::Insert(dml::insert(c)?)
+    } else if c.is("update") {
+        Statement::Update(update::update(c)?)
+    } else if c.is("delete") {
+        Statement::Delete(update::delete(c)?)
     } else if c.is("begin") {
         dml::begin(c)?
     } else if c.is("commit") {

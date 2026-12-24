@@ -7,9 +7,17 @@ use boundsdb_types::{
 
 use crate::expr::Binder;
 use crate::plan::{QueryPlan, SortKey};
+use crate::view;
 use crate::{at, unsupported};
 
 pub(crate) fn find_table<'a>(catalog: &'a Catalog, name: &Name) -> Result<&'a Table, Error> {
+    if catalog.find_view(&name.text).is_some() {
+        let message = format!(
+            "{} is a view, which is read-only and not a table",
+            name.text
+        );
+        return Err(at(ErrorCode::Unsupported, message, name.span));
+    }
     let table = catalog.find(&name.text).ok_or_else(|| {
         let message = format!("there is no table {}", name.text);
         at(ErrorCode::UnknownTable, message, name.span).with("table", &name.text)
@@ -93,7 +101,7 @@ fn sort_key<'a>(
 }
 
 /// `LIMIT` or `OFFSET`: a count that is written, or a parameter for one.
-fn window(source: &Ast, binder: &mut Binder<'_>) -> Result<(Expr, Span), Error> {
+pub(crate) fn window(source: &Ast, binder: &mut Binder<'_>) -> Result<(Expr, Span), Error> {
     let span = source.span;
     match source.kind {
         ExprKind::Literal(Value::BigInt(n)) if n >= 0 => {}
@@ -185,6 +193,9 @@ fn wildcards(query: &Select, table: &Table) -> Vec<Ast> {
 }
 
 pub(crate) fn bind_select(query: &Select, catalog: &Catalog) -> Result<QueryPlan, Error> {
+    if catalog.find_view(&query.from.text).is_some() {
+        return view::bind_select(query, catalog);
+    }
     let table = find_table(catalog, &query.from)?;
     let in_items = query.items.iter().any(|item| match item {
         SelectItem::Wildcard(_) => false,

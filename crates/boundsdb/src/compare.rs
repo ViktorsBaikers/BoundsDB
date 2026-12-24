@@ -2,6 +2,7 @@ use boundsdb_runtime::{Clause, run_by_clause};
 use boundsdb_types::{DataType, Error, ErrorCode, Revision, Value, Wide};
 
 use crate::Database;
+use crate::database::{View, rows};
 use crate::session::named;
 
 /// Two expressions to total over the same rows of one table.
@@ -51,48 +52,54 @@ fn subtract(candidate: &Value, baseline: &Value, data_type: DataType) -> Result<
 impl Database {
     /// Compares two expressions over the newest revision.
     pub fn compare(&self, request: &Comparison<'_>) -> Result<ComparisonResult, Error> {
-        let root = self.store.root();
-        let plan = boundsdb_binder::bind_comparison(
-            root.catalog(),
-            request.table,
-            request.baseline,
-            request.candidate,
-            request.filter,
-        )?;
-        let rows = root.rows(plan.query.table);
-        let totals = run_by_clause(&plan.query, rows, &[]).map_err(|failure| {
-            let table = root.catalog().table(plan.query.table);
-            let error = named(table.map(|t| &**t), failure.error);
-            let input = match failure.clause {
-                Some(Clause::Filter) => Some("filter"),
-                // The columns of the plan carry the names of the inputs.
-                Some(Clause::Aggregate(at)) => plan.query.columns.get(at).map(|c| c.name.as_str()),
-                None => None,
-            };
-            match input {
-                Some(input) => error.with("input", input),
-                None => error,
-            }
-        })?;
-        let data_type = plan.data_type;
-        let mut totals = totals.into_iter().flatten();
-        let mut total = |input| {
-            let missing = || Error::new(ErrorCode::Corrupt, "a total is missing");
-            let value = totals.next().ok_or_else(missing)?;
-            value
-                .widen(data_type)
-                .map_err(|error| error.with("input", input))
-        };
-        let baseline = total("baseline")?;
-        let candidate = total("candidate")?;
-        let difference = subtract(&candidate, &baseline, data_type)?;
-        Ok(ComparisonResult {
-            table: request.table.to_owned(),
-            revision: root.revision(),
-            data_type,
-            baseline,
-            candidate,
-            difference,
-        })
+        compare(&View::current(&self.store.root()), request)
     }
+}
+
+pub(crate) fn compare(
+    view: &View<'_>,
+    request: &Comparison<'_>,
+) -> Result<ComparisonResult, Error> {
+    let plan = boundsdb_binder::bind_comparison(
+        view.catalog,
+        request.table,
+        request.baseline,
+        request.candidate,
+        request.filter,
+    )?;
+    let groups = view.groups(&plan.query, &plan.query.fields(), &[])?;
+    let totals = run_by_clause(&plan.query, rows(&groups), &[]).map_err(|failure| {
+        let table = view.catalog.table(plan.query.table);
+        let error = named(table.map(|t| &**t), failure.error);
+        let input = match failure.clause {
+            Some(Clause::Filter) => Some("filter"),
+            // The columns of the plan carry the names of the inputs.
+            Some(Clause::Aggregate(at)) => plan.query.columns.get(at).map(|c| c.name.as_str()),
+            None => None,
+        };
+        match input {
+            Some(input) => error.with("input", input),
+            None => error,
+        }
+    })?;
+    let data_type = plan.data_type;
+    let mut totals = totals.into_iter().flatten();
+    let mut total = |input| {
+        let missing = || Error::new(ErrorCode::Corrupt, "a total is missing");
+        let value = totals.next().ok_or_else(missing)?;
+        value
+            .widen(data_type)
+            .map_err(|error| error.with("input", input))
+    };
+    let baseline = total("baseline")?;
+    let candidate = total("candidate")?;
+    let difference = subtract(&candidate, &baseline, data_type)?;
+    Ok(ComparisonResult {
+        table: request.table.to_owned(),
+        revision: view.revision,
+        data_type,
+        baseline,
+        candidate,
+        difference,
+    })
 }

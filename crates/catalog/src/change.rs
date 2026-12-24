@@ -2,29 +2,49 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use boundsdb_types::{
-    DataType, Error, ErrorCode, ExprKind, FieldId, TableId, limit_exceeded, limits,
+    DataType, Error, ErrorCode, ExprKind, FieldId, TableId, Value, limit_exceeded, limits,
 };
 
-use crate::{Catalog, Origin, Table};
+use crate::{Catalog, ColumnDef, Index, Origin, Table, View, evolve, index, view};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
-    CreateTable { table: Table, next_row_id: u64 },
+    CreateTable {
+        table: Table,
+        next_row_id: u64,
+    },
     DropTable(TableId),
     RenameTable(TableId, String),
     RenameColumn(TableId, FieldId, String),
     DropColumn(TableId, FieldId),
+    AddColumn {
+        table: TableId,
+        column: ColumnDef,
+    },
+    /// The complete state of a column after the change.
+    ColumnState {
+        table: TableId,
+        field: FieldId,
+        data_type: DataType,
+        nullable: bool,
+        default: Option<Value>,
+        missing: Option<Value>,
+    },
+    CreateIndex(Index),
+    DropIndex(u32),
+    CreateView(View),
+    DropView(u32),
 }
 
-fn refuse(code: ErrorCode, message: String) -> Error {
+pub(crate) fn refuse(code: ErrorCode, message: String) -> Error {
     Error::new(code, message)
 }
 
-fn invalid(message: &str) -> Error {
+pub(crate) fn invalid(message: &str) -> Error {
     refuse(ErrorCode::InvalidArgument, message.into())
 }
 
-fn name_fits(name: &str) -> Result<(), Error> {
+pub(crate) fn name_fits(name: &str) -> Result<(), Error> {
     if name.is_empty() {
         return Err(invalid("a name is empty"));
     }
@@ -37,7 +57,7 @@ fn name_fits(name: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn duplicate_table(name: &str) -> Error {
+pub(crate) fn duplicate_table(name: &str) -> Error {
     refuse(
         ErrorCode::DuplicateName,
         format!("a table named {name} exists already"),
@@ -48,7 +68,7 @@ fn duplicate_table(name: &str) -> Error {
 /// Checks a new table on its own and against the IDs in use.
 fn check_table(catalog: &Catalog, table: &Table) -> Result<(), Error> {
     name_fits(&table.name)?;
-    if catalog.find(&table.name).is_some() {
+    if catalog.find(&table.name).is_some() || catalog.find_view(&table.name).is_some() {
         return Err(duplicate_table(&table.name));
     }
     if catalog.tables.len() >= limits::MAX_TABLES {
@@ -158,14 +178,14 @@ fn check_table(catalog: &Catalog, table: &Table) -> Result<(), Error> {
 }
 
 impl Catalog {
-    fn expect(&mut self, id: TableId) -> Result<&mut Table, Error> {
+    pub(crate) fn expect(&mut self, id: TableId) -> Result<&mut Table, Error> {
         let table = self.tables.get_mut(&id);
         let table = table
             .ok_or_else(|| refuse(ErrorCode::UnknownTable, format!("no table has the ID {id}")))?;
         Ok(Arc::make_mut(table))
     }
 
-    fn expect_column(&self, id: TableId, field: FieldId) -> Result<usize, Error> {
+    pub(crate) fn expect_column(&self, id: TableId, field: FieldId) -> Result<usize, Error> {
         let table = self
             .table(id)
             .ok_or_else(|| refuse(ErrorCode::UnknownTable, format!("no table has the ID {id}")))?;
@@ -193,19 +213,23 @@ impl Catalog {
             }
             Change::DropTable(id) => {
                 self.expect(*id)?;
+                view::unused(self, *id, None)?;
+                self.indexes.retain(|_, index| index.table != *id);
                 self.tables.remove(id);
                 self.origins.remove(id);
             }
             Change::RenameTable(id, name) => {
                 name_fits(name)?;
-                if self.find(name).is_some() {
+                if self.find(name).is_some() || self.find_view(name).is_some() {
                     return Err(duplicate_table(name));
                 }
+                view::unused(self, *id, None)?;
                 self.expect(*id)?.name.clone_from(name);
             }
             Change::RenameColumn(id, field, name) => {
                 name_fits(name)?;
                 let at = self.expect_column(*id, *field)?;
+                view::unused(self, *id, Some(*field))?;
                 let table = self.expect(*id)?;
                 if table.column(name).is_some() {
                     let message = format!("a column named {name} exists already");
@@ -215,6 +239,8 @@ impl Catalog {
             }
             Change::DropColumn(id, field) => {
                 let at = self.expect_column(*id, *field)?;
+                view::unused(self, *id, Some(*field))?;
+                index::unused(self, *id, *field)?;
                 let table = self.expect(*id)?;
                 // Refused as such, whatever uses it.
                 if table.columns.len() == 1 {
@@ -235,6 +261,27 @@ impl Catalog {
                 }
                 table.columns.remove(at);
             }
+            Change::AddColumn { table, column } => evolve::add(self, *table, column)?,
+            Change::ColumnState {
+                table,
+                field,
+                data_type,
+                nullable,
+                default,
+                missing,
+            } => {
+                evolve::fits(default.as_ref(), *data_type)?;
+                evolve::fits(missing.as_ref(), *data_type)?;
+                let column = evolve::state(self, *table, *field, *data_type)?;
+                column.nullable = *nullable;
+                column.data_type = *data_type;
+                column.default.clone_from(default);
+                column.missing.clone_from(missing);
+            }
+            Change::CreateIndex(created) => index::create(self, created)?,
+            Change::DropIndex(id) => index::drop(self, *id)?,
+            Change::CreateView(created) => view::create(self, created)?,
+            Change::DropView(id) => view::drop(self, *id)?,
         }
         self.version += 1;
         Ok(())
@@ -272,6 +319,8 @@ mod tests {
                     name: "a".into(),
                     data_type: DataType::Boolean,
                     nullable: true,
+                    default: None,
+                    missing: None,
                 }],
                 keys: Vec::new(),
                 checks: (2..)
@@ -310,6 +359,8 @@ mod tests {
                     name: format!("c{id}"),
                     data_type: DataType::BigInt,
                     nullable: true,
+                    default: None,
+                    missing: None,
                 })
                 .collect();
             let next = columns.len() as u32 + 1;

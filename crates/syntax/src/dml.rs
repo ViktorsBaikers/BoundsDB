@@ -1,10 +1,13 @@
 use boundsdb_types::{ColumnAt, Error, limits};
 
 use crate::alter::name;
-use crate::ast::{Insert, Name, Statement};
+use crate::ast::{Conflict, Insert, Name, Statement};
 use crate::cursor::Cursor;
 use crate::expr::expression;
 use crate::lexer::TokenKind;
+use crate::select::select;
+use crate::snapshot;
+use crate::update::assignments;
 
 /// The items between parentheses, at most `max`, the limit of this `name`.
 pub(crate) fn list<'a, T>(
@@ -50,12 +53,18 @@ pub(crate) fn insert(c: &mut Cursor<'_>) -> Result<Insert, Error> {
         true => list(c, "MAX_COLUMNS", limits::MAX_COLUMNS, name)?,
         false => Vec::new(),
     };
-    if c.at_query() || ["select", "with", "default"].iter().any(|word| c.is(word)) {
+    if c.at_query() || ["with", "default"].iter().any(|word| c.is(word)) {
         return Err(c.unsupported("INSERT without VALUES"));
     }
-    c.expect("values")?;
+    let query = match c.is("select") {
+        true => Some(Box::new(select(c)?)),
+        false => None,
+    };
+    if query.is_none() {
+        c.expect("values")?;
+    }
     let (mut rows, mut row_spans) = (Vec::new(), Vec::new());
-    loop {
+    while query.is_none() {
         let start = c.start();
         let (number, mut at) = (rows.len() as u64 + 1, 0);
         rows.push(list(c, "MAX_COLUMNS", limits::MAX_COLUMNS, |c| {
@@ -72,6 +81,10 @@ pub(crate) fn insert(c: &mut Cursor<'_>) -> Result<Insert, Error> {
             break;
         }
     }
+    let conflict = match c.is("on") && c.next_is("conflict") {
+        true => Some(conflict(c)?),
+        false => None,
+    };
     if c.is("on") || c.is("returning") {
         return Err(c.unsupported("this INSERT clause"));
     }
@@ -80,13 +93,49 @@ pub(crate) fn insert(c: &mut Cursor<'_>) -> Result<Insert, Error> {
         columns,
         rows,
         row_spans,
+        query,
+        conflict,
+    })
+}
+
+/// `ON CONFLICT (columns) DO UPDATE SET ...`.
+fn conflict(c: &mut Cursor<'_>) -> Result<Conflict, Error> {
+    c.expect("on")?;
+    c.expect("conflict")?;
+    if c.is("on") {
+        return Err(c.unsupported("ON CONSTRAINT"));
+    }
+    if c.is("do") {
+        return Err(c.unsupported("ON CONFLICT without a target"));
+    }
+    let target = list(c, "MAX_KEY_COLUMNS", limits::MAX_KEY_COLUMNS, name)?;
+    if c.is("where") {
+        return Err(c.unsupported("a partial conflict target"));
+    }
+    c.expect("do")?;
+    if c.is("nothing") {
+        return Err(c.unsupported("DO NOTHING"));
+    }
+    c.expect("update")?;
+    c.expect("set")?;
+    let assignments = assignments(c)?;
+    if c.is("where") {
+        return Err(c.unsupported("a WHERE of ON CONFLICT"));
+    }
+    Ok(Conflict {
+        target,
+        assignments,
     })
 }
 
 pub(crate) fn begin(c: &mut Cursor<'_>) -> Result<Statement, Error> {
     c.expect("begin")?;
-    if c.eat("transaction") && c.is("id") {
+    let transaction = c.eat("transaction");
+    if transaction && c.is("id") {
         return supplied_identity(c);
+    }
+    if c.follows(&["as", "of", "snapshot"]) {
+        return snapshot::begin_at(c);
     }
     if c.follows(&["not", "deferrable"]) {
         return Err(c.unsupported("a transaction mode"));

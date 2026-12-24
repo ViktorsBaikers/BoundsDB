@@ -14,6 +14,18 @@ pub enum NoticeKind {
     TailDiscarded = 2,
     /// The record of earlier notices was damaged; the data needs no action.
     NoticesDamaged = 3,
+    /// A write turned the store into format 1.1, which position 1 builds refuse.
+    FormatUpgraded = 4,
+    /// No backup makes a repair possible.
+    NoBackup = 5,
+    /// Many data files; a compaction merges them.
+    ManyFiles = 6,
+    /// Older backups may no longer roll forward.
+    KeepBackup = 7,
+    /// The listed revisions are removed for good.
+    RemovalIsPermanent = 8,
+    /// The new store replaces the damaged one.
+    StoreReplaced = 9,
 }
 
 impl NoticeKind {
@@ -23,6 +35,12 @@ impl NoticeKind {
             NoticeKind::FrontierRecordDamaged => "FRONTIER_RECORD_DAMAGED",
             NoticeKind::TailDiscarded => "TAIL_DISCARDED",
             NoticeKind::NoticesDamaged => "NOTICES_DAMAGED",
+            NoticeKind::FormatUpgraded => "FORMAT_UPGRADED",
+            NoticeKind::NoBackup => "NO_BACKUP",
+            NoticeKind::ManyFiles => "MANY_FILES",
+            NoticeKind::KeepBackup => "KEEP_BACKUP",
+            NoticeKind::RemovalIsPermanent => "REMOVAL_IS_PERMANENT",
+            NoticeKind::StoreReplaced => "STORE_REPLACED",
         }
     }
 }

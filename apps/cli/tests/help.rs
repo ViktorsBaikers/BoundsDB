@@ -159,8 +159,9 @@ fn recovery_example_runs() {
         "That first command on a copy, also in each new container from an image, writes every \
          file again and waits until the file system has saved what all programs wrote to it; \
          `init` waits for that too.",
-        "The first command after a move, or after a kill or a power loss that follows a \
-         checkpoint, can also wait until the file system has saved what all programs wrote to it.",
+        "The first command after a move, after a failed checkpoint, or after a kill or a power loss \
+         that follows a checkpoint, can also wait until the file system has saved what all \
+         programs wrote to it.",
         "Keep the original, or a backup, until a command has opened the copy without an error: \
          when saving failed, the copy can be damaged, and then it has to be made again.",
         "A copy of a whole disk, partition or image file is not recognised as a copy: whoever \
@@ -168,15 +169,16 @@ fn recovery_example_runs() {
          the image.",
         "The note `settled` in the database directory records what was saved there; it counts \
          only where it was written.",
-        "After a kill, Ctrl-C, a power loss or a failure that stopped writes the next command \
-         copies the whole log once, and also each checkpoint that was written after the database \
-         was last saved here. Where times are kept in whole seconds, nearly every command does.",
+        "After a kill, Ctrl-C or a power loss the next command copies the whole log once, and also \
+         each checkpoint that was written after the database was last saved here. After a failure \
+         that stopped writes, the next command can copy the whole log. Where times are kept in \
+         whole seconds, nearly every command does.",
         "Copy the directory only while nothing has the database open.",
         "When the directory is moved, replaced or removed while it is open, writes are refused \
          with IO_ERROR, except on Windows and while `mv` still copies the directory to another \
          file system: move it only while nothing has it open.",
-        "A commit during that `mv`, or a session that ends during it, can leave the moved \
-         database without that commit or CORRUPT, and `mv` has then removed the original: look up \
+        "A commit during that `mv`, or closing or dropping the `Database` during it, can leave the \
+         moved database incomplete or CORRUPT, and `mv` has then removed the original: look up \
          there the identity of each commit made since that `mv` began, and restore a backup if it \
          does not open.",
         "A restored copy lacks what was committed after it was made: look up there the identity of \
@@ -237,8 +239,10 @@ fn recovery_example_runs() {
          change, not only one by another program.",
         "The database directory belongs to the database: put no files of your own in it, because \
          opening removes or overwrites `tmp-boot`, `tmp-notices`, `tmp-frontier`, \
-         `tmp-checkpoint`, `tmp-log` and `settled`, and removes each file named `checkpoint-` and \
-         16 hex digits that it does not use.",
+         `tmp-checkpoint`, `tmp-log`, `tmp-data`, `tmp-backup`, `settled` and `settled-files`, and \
+         removes each file named `checkpoint-` and 16 hex digits, and each unnamed `data-` and \
+         `log-` file, that it does not use.",
+        "A hard-link copy, or one that shares its blocks, can need room for all its files.",
         "When a file is replaced, its owner, group and mode are kept as far as the user of the \
          command may set them; access control lists are not kept.",
         "A file that had one loses it, and its group then gets the rights of the mask of the list, \
@@ -424,8 +428,8 @@ fn help_json_names_the_fields_of_the_output() {
 /// Every statement form that `help sql` lists, as listed, with one instance.
 const FORMS: [(&str, &str); 14] = [
     (
-        "CREATE TABLE name (column type [[NOT] NULL] [PRIMARY KEY] [UNIQUE] [CHECK (rule)], ...,\n  \
-         PRIMARY KEY (columns), UNIQUE (columns), CHECK (rule))",
+        "CREATE TABLE name (column type [[NOT] NULL] [DEFAULT constant] [PRIMARY KEY] [UNIQUE]\n  \
+         [CHECK (rule)], ...,\n  PRIMARY KEY (columns), UNIQUE (columns), CHECK (rule))",
         "CREATE TABLE a (k BIGINT NOT NULL PRIMARY KEY, u TEXT UNIQUE CHECK (u <> ''), v BIGINT, \
          w BIGINT NULL, UNIQUE (k, v), CHECK (w > 0))",
     ),
@@ -477,6 +481,39 @@ const FORMS: [(&str, &str); 14] = [
     ("EXPLAIN SELECT ...", "EXPLAIN SELECT k FROM b"),
 ];
 
+/// The lines of H12 that are only checked for being listed: the slice that
+/// completes each runs it in its own test.
+const STUBS: [&str; 22] = [
+    "UPDATE name SET column = expression, ... [WHERE condition]",
+    "DELETE FROM name [WHERE condition]",
+    "INSERT INTO name [(columns)] SELECT ...",
+    "INSERT INTO name ... ON CONFLICT (columns) DO UPDATE SET column = expression, ...",
+    "ALTER TABLE name ADD COLUMN column type [NOT NULL] [DEFAULT constant]",
+    "ALTER TABLE name ALTER COLUMN column SET NOT NULL | SET DEFAULT constant | DROP DEFAULT | TYPE type",
+    "CREATE [UNIQUE] INDEX name ON name (columns)",
+    "DROP INDEX name",
+    "CREATE VIEW name AS SELECT ...",
+    "DROP VIEW name",
+    "BEGIN [TRANSACTION] AS OF SNAPSHOT n",
+    "SHOW SNAPSHOTS [LIMIT n] [OFFSET m]",
+    "boundsdb snapshots PATH [--limit N] [--offset N]",
+    "boundsdb checkpoint PATH",
+    "boundsdb retention set PATH [--revisions N] [--age-seconds N]",
+    "boundsdb retention clear PATH",
+    "boundsdb retention preview PATH",
+    "boundsdb compact PATH [--preview ID]",
+    "boundsdb pins PATH [--open REVISION [--seconds N] | --cancel ID]",
+    "boundsdb backup PATH DEST",
+    "boundsdb check PATH",
+    "boundsdb repair PATH --from COPY --to NEW",
+];
+
+fn sql_stubs() -> impl Iterator<Item = &'static str> {
+    STUBS
+        .into_iter()
+        .filter(|line| !line.starts_with("boundsdb "))
+}
+
 /// The forms that `help sql` names in its sentences.
 const SENTENCES: [&str; 6] = [
     "SELECT ALL * FROM b; SELECT t.k FROM b AS t WHERE t.k > 0",
@@ -515,7 +552,8 @@ fn every_form_of_help_sql_runs() {
     let text = help("sql");
     let (_, listed) = text.split_once("commits on success.\n").unwrap();
     let (listed, rules) = listed.split_once("\nAn item is ").unwrap();
-    let forms: Vec<&str> = FORMS.iter().map(|(form, _)| *form).collect();
+    let forms = FORMS.iter().map(|(form, _)| *form);
+    let forms: Vec<&str> = forms.chain(sql_stubs()).collect();
     assert_eq!(listed, forms.join("\n"));
     for (form, instance) in FORMS {
         sql(db, instance).unwrap_or_else(|error| panic!("{form}: {error}"));
@@ -644,6 +682,7 @@ fn filled(line: &str) -> String {
         let bare = word.trim_matches(['[', ']']);
         let value = match bare {
             "PATH" => "db",
+            "N" => "1",
             "SQL" => "'SELECT units FROM usage'",
             "T" => "usage",
             "EXPR" => "units",
@@ -660,7 +699,15 @@ fn filled(line: &str) -> String {
 fn usage_lines_and_literals_run() {
     let temp = Temp::new("usage");
     let lines = usage_lines();
-    assert_eq!(lines.len(), 7, "{lines:?}");
+    assert_eq!(lines.len(), 17, "{lines:?}");
+    let stubs = STUBS.iter().filter(|line| line.starts_with("boundsdb "));
+    for stub in stubs.clone() {
+        assert!(lines.iter().any(|line| line == stub), "{stub}: {lines:?}");
+    }
+    let lines: Vec<&String> = lines
+        .iter()
+        .filter(|line| !stubs.clone().any(|stub| stub == line))
+        .collect();
     let (init, others) = lines.split_first().unwrap();
     said(&temp.0, &filled(init));
     said(

@@ -172,6 +172,9 @@ struct Stops(&'static str);
 struct StopsFile(Box<dyn VfsFile>, &'static str);
 
 impl Vfs for Stops {
+    fn now(&self) -> std::time::SystemTime {
+        StdVfs.now()
+    }
     fn resolve(&self, path: &Path) -> io::Result<PathBuf> {
         StdVfs.resolve(path)
     }
@@ -390,6 +393,9 @@ fn file_size_limit_returns_error() {
 struct Records(Mutex<Vec<PathBuf>>);
 
 impl Vfs for Records {
+    fn now(&self) -> std::time::SystemTime {
+        StdVfs.now()
+    }
     fn resolve(&self, path: &Path) -> io::Result<PathBuf> {
         StdVfs.resolve(path)
     }
@@ -680,7 +686,7 @@ fn stored_bytes(dir: &Path) {
         &database,
         dir,
         "INSERT INTO t VALUES (2, NULL)",
-        "MAX_STORE_BYTES",
+        "MAX_HELD_BYTES",
     );
     drop(database);
 
@@ -703,7 +709,7 @@ fn stored_bytes(dir: &Path) {
     let held = max - 257;
     assert_eq!(store.root().bytes(), held);
     let error = insert(&store, 4, vec![Value::BigInt(2)]).unwrap_err();
-    assert_eq!(error.detail("limit"), Some("MAX_STORE_BYTES"), "{error}");
+    assert_eq!(error.detail("limit"), Some("MAX_HELD_BYTES"), "{error}");
     store.checkpoint().unwrap();
     drop(store);
     let store = open();

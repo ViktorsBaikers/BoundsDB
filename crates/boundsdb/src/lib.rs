@@ -24,36 +24,38 @@
 //! also in each new container from an image, writes every file again and waits
 //! until the file system has saved what all programs wrote to it;
 //! [`Database::init`] waits for that too. The first [`Database::open`] after a
-//! move, or after a kill or a power loss that follows a checkpoint, can also
-//! wait until the file system has saved what all programs wrote to it. Keep the
-//! original, or a backup, until [`Database::open`] has opened the copy without
-//! an error: when saving failed, the copy can be damaged, and then it has to be
-//! made again. A copy of a whole disk, partition or image file is not
-//! recognised as a copy: whoever makes it has to see that it is saved, for
-//! example with `sync` on the machine that holds the image. The note `settled`
-//! in the database directory records what was saved there; it counts only where
-//! it was written. After a kill, Ctrl-C, a power loss or a failure that stopped
-//! writes the next open copies the whole log once, and also each checkpoint
-//! that was written after the database was last saved here. Where times are
-//! kept in whole seconds, nearly every open does. Copy the directory only while no handle has the database
-//! open. When the directory is moved, replaced or removed while it is open,
-//! writes are refused with [`ErrorCode::IoError`], except on Windows and while
-//! `mv` still copies the directory to another file system: move it only while
-//! no handle has it open. A commit during that `mv`, or a session that ends
-//! during it, can leave the moved database without that commit or
-//! [`ErrorCode::Corrupt`], and `mv` has then removed the original: look up
-//! there the identity of each commit made since that `mv` began, and restore a
-//! backup if it does not open. A restored copy lacks what
-//! was committed after it was made: look up there the identity of each of those
-//! commits and run again what is missing. A hard-link copy, as `cp -al` makes,
-//! shares its files with the database until [`Database::open`] has opened one
-//! of the two without an error: until then it is no backup. `LOCK` stays shared
-//! for good, so only one of the two can ever be open at a time; a copy with
-//! `cp -a` has its own. After a hard-link copy was made or removed, the next
-//! [`Database::open`] of either of the two, the original included, writes the
-//! files again and can wait until the file system has saved what all programs
-//! wrote to it. Make a hard-link copy only while no handle has the database
-//! open. A handle kept on one blocks the other for as long as it lives.
+//! move, after a failed checkpoint, or after a kill or a power loss that
+//! follows a checkpoint, can also wait until the file system has saved what all
+//! programs wrote to it. Keep the original, or a backup, until
+//! [`Database::open`] has opened the copy without an error: when saving failed,
+//! the copy can be damaged, and then it has to be made again. A copy of a whole
+//! disk, partition or image file is not recognised as a copy: whoever makes it
+//! has to see that it is saved, for example with `sync` on the machine that
+//! holds the image. The note `settled` in the database directory records what
+//! was saved there; it counts only where it was written. After a kill, Ctrl-C
+//! or a power loss the next open copies the whole log once, and also each
+//! checkpoint that was written after the database was last saved here. After a
+//! failure that stopped writes, the next open can copy the whole log. Where
+//! times are kept in whole seconds, nearly every open does. Copy the directory
+//! only while no handle has the database open. When the directory is moved,
+//! replaced or removed while it is open, writes are refused with
+//! [`ErrorCode::IoError`], except on Windows and while `mv` still copies the
+//! directory to another file system: move it only while no handle has it open.
+//! A commit during that `mv`, or closing or dropping the `Database` during it,
+//! can leave the moved database incomplete or [`ErrorCode::Corrupt`], and `mv`
+//! has then removed the original: look up there the identity of each commit
+//! made since that `mv` began, and restore a backup if it does not open. A
+//! restored copy lacks what was committed after it was made: look up there the
+//! identity of each of those commits and run again what is missing. A hard-link
+//! copy, as `cp -al` makes, shares its files with the database until
+//! [`Database::open`] has opened one of the two without an error: until then it
+//! is no backup. `LOCK` stays shared for good, so only one of the two can ever
+//! be open at a time; a copy with `cp -a` has its own. After a hard-link copy
+//! was made or removed, the next [`Database::open`] of either of the two, the
+//! original included, writes the files again and can wait until the file system
+//! has saved what all programs wrote to it. Make a hard-link copy only while no
+//! handle has the database open. A handle kept on one blocks the other for as
+//! long as it lives.
 //!
 //! ## A full disk
 //!
@@ -112,16 +114,23 @@
 //!
 //! The database directory belongs to the database: put no files of your own in
 //! it, because [`Database::open`] removes or overwrites `tmp-boot`,
-//! `tmp-notices`, `tmp-frontier`, `tmp-checkpoint`, `tmp-log` and `settled`,
-//! and removes each file named `checkpoint-` and 16 hex digits that it does not
-//! use. When a file is replaced, its owner, group and mode are kept as far as
-//! the user of the process may set them; access control lists are not kept. A
-//! file that had one loses it, and its group then gets the rights of the mask
-//! of the list, so check the mode of the group after the first open; a default
-//! list of the directory applies to replaced files. To give other users access,
-//! use the mode and the group, or the permissions of the directory. When the
-//! path, or a directory above it, is a symbolic link, `init` and an open work
-//! where the link leads.
+//! `tmp-notices`, `tmp-frontier`, `tmp-checkpoint`, `tmp-log`, `tmp-data`,
+//! `tmp-backup`, `settled` and `settled-files`, and removes each file named
+//! `checkpoint-` and 16 hex digits, and each unnamed `data-` and `log-` file,
+//! that it does not use. When a file is replaced, its owner, group and mode are
+//! kept as far as the user of the process may set them; access control lists
+//! are not kept. A file that had one loses it, and its group then gets the
+//! rights of the mask of the list, so check the mode of the group after the
+//! first open; a default list of the directory applies to replaced files. To
+//! give other users access, use the mode and the group, or the permissions of
+//! the directory. When the path, or a directory above it, is a symbolic link,
+//! `init` and an open work where the link leads.
+//!
+//! # Format
+//!
+//! [`Database::init`] writes format 1.0. The first durable write turns a
+//! database into format 1.1, which builds of the first release refuse; the
+//! calls that do say so. There is no way back.
 //!
 //! # Example
 //!
@@ -169,25 +178,45 @@
 #![deny(missing_docs)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+mod access;
+mod backup;
 mod catalog;
 mod compare;
 mod database;
+mod dml;
+mod evolve;
+mod grant;
+mod index;
 mod load;
+mod maintain;
+mod pins;
 mod prepared;
+mod reader;
 mod session;
+mod snapshot;
+mod view;
 
+pub use access::Access;
+pub use backup::{Backup, Check, Repair, Repairable};
 #[doc(hidden)]
 pub use boundsdb_store::doctor_step;
-pub use boundsdb_store::{Health, Notice, NoticeKind};
+pub use boundsdb_store::{
+    Blocked, BlockedKind, Compaction, Health, Notice, NoticeKind, Pin, PinKind, Preview, Storage,
+};
 #[cfg(feature = "fault-injection")]
-pub use boundsdb_store::{Identity, OwnerMode, StoreLimits, Vfs, VfsFile};
+pub use boundsdb_store::{HistoryLimits, Identity, OwnerMode, StoreLimits, Vfs, VfsFile};
 pub use boundsdb_syntax::{Piece, Splitter};
 pub use boundsdb_types::{
-    Column, ConstraintId, DataType, DatabaseId, Error, ErrorCode, FieldId, Revision, Span, TableId,
-    TransactionId, Value, limits,
+    Column, ConstraintId, DataType, DatabaseId, Dependency, Error, ErrorCode, Fence, FenceReason,
+    FieldId, Grant, GrantId, GrantStatus, Outbox, OutboxEntry, PinId, PreviewId, Retention,
+    Revision, Span, TableId, TransactionId, Value, limits,
 };
-pub use catalog::{CatalogView, CheckView, ColumnView, KeyView, TableView};
+pub use catalog::{
+    CatalogView, CheckView, ColumnView, IndexView, KeyView, TableView, ViewDefinition,
+};
 pub use compare::{Comparison, ComparisonResult};
 pub use database::Database;
 pub use prepared::{Prepared, StatementKind};
+pub use reader::Reader;
 pub use session::{Outcome, Rows, Session};
+pub use snapshot::{Snapshot, SnapshotKind};

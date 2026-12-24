@@ -2,14 +2,23 @@ use boundsdb_catalog::Catalog;
 use boundsdb_syntax::ast::Insert;
 use boundsdb_types::{Error, ErrorCode, FieldId};
 
-use crate::at;
 use crate::ddl::find_column;
 use crate::expr::Binder;
 use crate::plan::InsertPlan;
-use crate::select::find_table;
+use crate::select::{bind_select, find_table};
+use crate::{at, unsupported};
 
 pub(crate) fn bind_insert(statement: &Insert, catalog: &Catalog) -> Result<InsertPlan, Error> {
     let table = find_table(catalog, &statement.table)?;
+    if let Some(conflict) = &statement.conflict {
+        let span = conflict.target.first().map(|name| name.span);
+        return Err(unsupported(
+            "ON CONFLICT",
+            span.unwrap_or(statement.table.span),
+        ));
+    }
+    let query = statement.query.as_ref();
+    let query = query.map(|query| bind_select(query, catalog)).transpose()?;
     let mut targets: Vec<FieldId> = Vec::new();
     for name in &statement.columns {
         let id = find_column(table, name)?;
@@ -56,5 +65,7 @@ pub(crate) fn bind_insert(statement: &Insert, catalog: &Catalog) -> Result<Inser
         targets,
         rows,
         spans: statement.row_spans.clone(),
+        query: query.map(Box::new),
+        conflict: None,
     })
 }

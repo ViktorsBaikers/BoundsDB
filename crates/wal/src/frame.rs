@@ -47,19 +47,35 @@ pub struct FrameHeader {
     /// The catalog version after the commit.
     pub catalog_version: u64,
     pub previous_digest: Digest,
+    /// `None` for a frame of format 1.0.
+    pub stamp: Option<Stamp>,
+}
+
+/// What a frame of format 1.1 adds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    /// Not the COMMIT of a session.
+    pub maintenance: bool,
+    /// Microseconds from 1970-01-01.
+    pub commit_time: u64,
 }
 
 impl FrameHeader {
     pub fn encode(&self) -> [u8; FRAME_HEADER_BYTES] {
         let mut out = [0; FRAME_HEADER_BYTES];
         out[..8].copy_from_slice(&FRAME_MAGIC);
-        out[8..10].copy_from_slice(&1u16.to_le_bytes());
-        out[10..12].copy_from_slice(&1u16.to_le_bytes());
+        let (version, kind, time) = match self.stamp {
+            None => (1u16, 1u16, 0),
+            Some(stamp) => (2, 1 + u16::from(stamp.maintenance), stamp.commit_time),
+        };
+        out[8..10].copy_from_slice(&version.to_le_bytes());
+        out[10..12].copy_from_slice(&kind.to_le_bytes());
         out[12..16].copy_from_slice(&self.op_count.to_le_bytes());
         out[16..32].copy_from_slice(&self.transaction.0);
         out[32..40].copy_from_slice(&self.revision.0.to_le_bytes());
         out[40..48].copy_from_slice(&self.body_length.to_le_bytes());
         out[48..56].copy_from_slice(&self.catalog_version.to_le_bytes());
+        out[56..64].copy_from_slice(&time.to_le_bytes());
         out[64..96].copy_from_slice(&self.previous_digest);
         out
     }
@@ -77,9 +93,17 @@ impl FrameHeader {
             body_length: u64::from_le_bytes(field(bytes, 40)),
             catalog_version: u64::from_le_bytes(field(bytes, 48)),
             previous_digest: field(bytes, 64),
+            // Anything else is not canonical and fails the comparison below.
+            stamp: (u16::from_le_bytes(field(bytes, 8)) == 2).then(|| Stamp {
+                maintenance: u16::from_le_bytes(field(bytes, 10)) == 2,
+                commit_time: u64::from_le_bytes(field(bytes, 56)),
+            }),
         };
-        let fits = header.op_count as usize <= limits::MAX_OPS
-            && header.body_length <= limits::MAX_TRANSACTION_BYTES as u64;
+        let max = match header.stamp {
+            None => limits::MAX_TRANSACTION_BYTES,
+            Some(_) => limits::MAX_FRAME_BYTES,
+        };
+        let fits = header.op_count as usize <= limits::MAX_OPS && header.body_length <= max as u64;
         (fits && header.encode() == bytes).then_some(header)
     }
 

@@ -336,6 +336,15 @@ impl<'a> Cursor<'a> {
         self.lexed.span(start, end)
     }
 
+    /// The source text from `start` to the end of the last token read.
+    pub fn text_from(&self, start: usize) -> &'a str {
+        let last = self
+            .at
+            .checked_sub(1)
+            .map(|last| self.lexed.tokens[last].end);
+        &self.text[start..last.map_or(start, |end| end.max(start))]
+    }
+
     /// The first comment of the text.
     pub fn comment(&self) -> Option<Span> {
         self.lexed

@@ -4,6 +4,7 @@ use std::io;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use boundsdb_types::Error;
 
@@ -41,6 +42,8 @@ pub trait Vfs: Send + Sync {
     fn place(&self, dir: &Path) -> io::Result<Identity>;
     /// Waits until the clock of the file system has moved.
     fn tick(&self);
+    /// The time of day, which commits and pins record.
+    fn now(&self) -> SystemTime;
 }
 
 /// What tells a file apart from a copy and from an earlier state of itself.
@@ -261,6 +264,9 @@ where
     fn tick(&self) {
         self.vfs.tick()
     }
+    fn now(&self) -> SystemTime {
+        self.vfs.now()
+    }
 }
 
 /// The file system of the operating system.
@@ -302,6 +308,10 @@ fn directory(path: &Path) -> io::Result<File> {
 }
 
 impl Vfs for StdVfs {
+    fn now(&self) -> SystemTime {
+        SystemTime::now()
+    }
+
     fn resolve(&self, path: &Path) -> io::Result<PathBuf> {
         fs::canonicalize(path)
     }
@@ -581,6 +591,9 @@ mod tests {
     }
 
     impl Vfs for Duplicated {
+        fn now(&self) -> std::time::SystemTime {
+            StdVfs.now()
+        }
         fn resolve(&self, path: &Path) -> io::Result<PathBuf> {
             StdVfs.resolve(path)
         }

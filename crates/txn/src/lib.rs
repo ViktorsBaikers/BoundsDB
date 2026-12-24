@@ -2,11 +2,13 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
-mod constraint;
+mod change;
+pub mod constraint;
+pub mod upsert;
 
 use boundsdb_catalog::Change;
 use boundsdb_store::{Root, Staged, Store, duplicate_transaction};
-use boundsdb_types::{Error, ErrorCode, Revision, TableId, TransactionId, Value};
+use boundsdb_types::{Error, ErrorCode, Revision, RowId, TableId, TransactionId, Value};
 pub use constraint::RowCheck;
 
 /// The changes of one statement or load.
@@ -16,6 +18,16 @@ pub enum Write<'a> {
     Rows {
         table: TableId,
         rows: &'a mut dyn Iterator<Item = Result<Vec<Value>, Error>>,
+    },
+    /// The new images of current rows, ascending by row, one value for every column.
+    Update {
+        table: TableId,
+        rows: Vec<(RowId, Vec<Value>)>,
+    },
+    /// Current rows to remove, ascending.
+    Delete {
+        table: TableId,
+        rows: Vec<RowId>,
     },
 }
 
@@ -74,6 +86,30 @@ impl Transaction {
         self.failed
     }
 
+    /// Before the first write stages a row: the store makes room, and the transaction
+    /// pins what that left when no commit came between.
+    pub fn make_room(&mut self, store: &Store) -> Result<(), Error> {
+        if self.has_writes() {
+            return Ok(());
+        }
+        store.make_room()?;
+        let root = store.root();
+        if root.revision() == self.base() {
+            self.staged = Staged::new(&root);
+        }
+        Ok(())
+    }
+
+    /// Stages the position of a source, which the commit stores with its rows.
+    pub fn set_source(&mut self, name: &str, position: &[u8]) -> Result<(), Error> {
+        if self.failed {
+            return Err(aborted());
+        }
+        let staged = self.staged.set_source(name, position);
+        self.failed = staged.is_err();
+        staged
+    }
+
     /// After this only a rollback is left.
     pub fn fail(&mut self) {
         self.failed = true;
@@ -96,6 +132,8 @@ impl Transaction {
                     None => Ok(()),
                 })
             }
+            Write::Update { table, rows } => change::update(&mut self.staged, table, rows, check),
+            Write::Delete { table, rows } => self.staged.delete(table, &rows),
         };
         self.failed = staged.is_err();
         staged

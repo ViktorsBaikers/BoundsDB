@@ -59,7 +59,7 @@ fn stage(
         columns
             .map(|(column, source)| {
                 let Some(at) = *source else {
-                    return Ok(Value::Null);
+                    return Ok(column.default.clone().unwrap_or(Value::Null));
                 };
                 let value = std::mem::replace(&mut row[at], Value::Null);
                 assign(value, column.data_type)

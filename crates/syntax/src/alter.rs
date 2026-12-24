@@ -4,10 +4,11 @@ use boundsdb_types::Error;
 
 use crate::ast::{Name, Statement};
 use crate::cursor::Cursor;
+use crate::evolve;
 
 /// Refuses a form that this dialect does not have; a statement that stops short
 /// is a syntax error.
-fn other(c: &Cursor<'_>, form: &str, expected: &str) -> Error {
+pub(crate) fn other(c: &Cursor<'_>, form: &str, expected: &str) -> Error {
     // No statement goes to `TO` or `COLUMN` directly here.
     match c.at_end() || c.is(";") || c.is("to") || c.is("column") || c.doubled() {
         true => c.syntax(expected),
@@ -57,6 +58,14 @@ fn action(c: &mut Cursor<'_>) -> Result<Statement, Error> {
             let to = name(c)?;
             return Ok(Statement::RenameColumn { table, column, to });
         }
+    } else if c.is("add") && c.next_is("column") {
+        c.advance();
+        c.advance();
+        return evolve::add_column(c, table);
+    } else if c.is("alter") && c.next_is("column") {
+        c.advance();
+        c.advance();
+        return evolve::alter_column(c, table);
     } else if c.eat("drop") && c.eat("column") {
         let column = name(c)?;
         if c.is("cascade") || c.is("restrict") {

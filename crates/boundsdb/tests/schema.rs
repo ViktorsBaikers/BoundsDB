@@ -402,11 +402,6 @@ fn refusal_reads_no_row() {
             ErrorCode::UnknownColumn,
             "no",
         ),
-        (
-            "ALTER TABLE t ADD COLUMN d BIGINT",
-            ErrorCode::Unsupported,
-            "ADD",
-        ),
         ("ALTER TABLE t DROP b", ErrorCode::Unsupported, "b"),
         (
             "ALTER TABLE IF EXISTS t RENAME TO n",
@@ -421,7 +416,6 @@ fn refusal_reads_no_row() {
         ),
         ("DROP TABLE t CASCADE", ErrorCode::Unsupported, "CASCADE"),
         ("DROP TABLE t, t", ErrorCode::Unsupported, ","),
-        ("DROP VIEW t", ErrorCode::Unsupported, "VIEW"),
         ("SHOW COLUMNS", ErrorCode::Unsupported, "COLUMNS"),
         ("ALTER TABLE t RENAME b TO n", ErrorCode::Unsupported, "b"),
         ("SHOW TABLES t", ErrorCode::SyntaxError, "t"),

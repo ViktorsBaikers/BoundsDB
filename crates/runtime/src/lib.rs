@@ -78,7 +78,7 @@ fn values<'a>(
 }
 
 /// Refuses a value that its place cannot take, before any row is read.
-fn check_parameters(plan: &QueryPlan, params: &[Value]) -> Result<(), Error> {
+pub fn check_parameters(plan: &QueryPlan, params: &[Value]) -> Result<(), Error> {
     let spans = &plan.spans;
     let clauses = plan.filter.iter().map(|e| (e, spans.filter.as_ref()));
     let keys = plan.group_by.iter().enumerate();
@@ -124,7 +124,7 @@ fn parameter(
 }
 
 /// The number of rows of `LIMIT` or `OFFSET`.
-fn row_count(expr: &Expr, params: &[Value], span: Option<&Span>) -> Result<usize, Error> {
+pub fn row_count(expr: &Expr, params: &[Value], span: Option<&Span>) -> Result<usize, Error> {
     let none = Row {
         fields: &[],
         values: &[],

@@ -4,7 +4,7 @@ use boundsdb_binder::{Plan, Reference, bind, references};
 use boundsdb_catalog::{Catalog, Origin};
 use boundsdb_syntax::ast::Statement;
 use boundsdb_syntax::{Parsed, parse_statement};
-use boundsdb_types::{Error, ErrorCode, Span};
+use boundsdb_types::{Error, ErrorCode, Revision, Span};
 
 /// What running a statement does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,14 +28,23 @@ impl StatementKind {
             Statement::Select(_)
             | Statement::Explain(_)
             | Statement::ShowTables
-            | Statement::Describe { .. } => StatementKind::Read,
+            | Statement::Describe { .. }
+            | Statement::ShowSnapshots { .. } => StatementKind::Read,
             Statement::CreateTable(_)
             | Statement::DropTable { .. }
             | Statement::RenameTable { .. }
             | Statement::RenameColumn { .. }
             | Statement::DropColumn { .. }
+            | Statement::AddColumn { .. }
+            | Statement::AlterColumn { .. }
+            | Statement::CreateIndex { .. }
+            | Statement::DropIndex { .. }
+            | Statement::CreateView { .. }
+            | Statement::DropView { .. }
+            | Statement::Update(_)
+            | Statement::Delete(_)
             | Statement::Insert(_) => StatementKind::Write,
-            Statement::Begin { .. } => StatementKind::Begin,
+            Statement::Begin { .. } | Statement::BeginAt { .. } => StatementKind::Begin,
             Statement::Commit => StatementKind::Commit,
             Statement::Rollback => StatementKind::Rollback,
         }
@@ -99,6 +108,14 @@ impl Prepared {
     /// What running the statement does.
     pub fn kind(&self) -> StatementKind {
         self.kind
+    }
+
+    /// The revision that a `BEGIN AS OF SNAPSHOT` reads.
+    pub fn snapshot(&self) -> Option<Revision> {
+        match self.plan {
+            Plan::BeginAt(revision) => Some(revision),
+            _ => None,
+        }
     }
 
     /// The plan for `catalog`. `scope` names the transaction whose uncommitted

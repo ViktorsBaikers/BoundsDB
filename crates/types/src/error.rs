@@ -84,6 +84,18 @@ codes! {
     Corrupt = "CORRUPT", 5, "Keep the files as they are and restore a copy.";
     /// The files have a format that this build does not read.
     UnsupportedFormat = "UNSUPPORTED_FORMAT", 5, "Use a build that supports the found format.";
+    /// A write in a session that reads an old snapshot.
+    HistoricalSession = "HISTORICAL_SESSION", 2, "Run ROLLBACK, then write in an ordinary transaction.";
+    /// The revision was removed, or a running compaction is removing it.
+    SnapshotExpired = "SNAPSHOT_EXPIRED", 2, "Choose a revision that SHOW SNAPSHOTS lists.";
+    /// The session was withdrawn.
+    AccessWithdrawn = "ACCESS_WITHDRAWN", 2, "Ask the owner of the store for a new session.";
+    /// No index, view, pin, preview, grant or snapshot of that identity exists.
+    UnknownObject = "UNKNOWN_OBJECT", 2, "List that kind with its command; for a grant, register it; for a preview, make a new one with `retention preview`, or run `compact` without one to finish an interrupted run; this upgrades a 1.0 store to format 1.1.";
+    /// The pin was cancelled or passed its expiry.
+    PinExpired = "PIN_EXPIRED", 5, "Begin again on a retained snapshot.";
+    /// The copy and the log cannot be shown to end at the acknowledged frontier.
+    RepairRefused = "REPAIR_REFUSED", 5, "PATH is unchanged; follow the step that the message names.";
 }
 
 /// Where in the input an error is.
@@ -162,28 +174,143 @@ impl Error {
         found.map(|(_, value)| value.as_str())
     }
 
-    /// The next step for the user. For `LIMIT_EXCEEDED` the `limit` detail, a
-    /// constant name from `limits`, selects it.
+    /// The next step for the user. The `limit` detail of `LIMIT_EXCEEDED`, the `cause`
+    /// of `CORRUPT` and `REPAIR_REFUSED`, and the `operation` of a failed write without a
+    /// transaction identity select it.
     pub fn action(&self) -> &str {
-        if self.code != ErrorCode::LimitExceeded {
-            return self.code.action();
-        }
-        match self.detail("limit") {
-            Some("MAX_LOG_SINCE_CHECKPOINT") => {
-                "Run `boundsdb sql PATH -c \"\"` or call `Database::checkpoint`, then run again only \
-                 what was not reported as committed."
+        let detail = |key| self.detail(key).unwrap_or("");
+        let chosen = match self.code {
+            ErrorCode::LimitExceeded => limit_action(detail("limit")),
+            ErrorCode::Corrupt => corrupt_action(detail("cause")),
+            ErrorCode::RepairRefused => repair_action(detail("cause")),
+            ErrorCode::CommitUnknown | ErrorCode::ReadOnly | ErrorCode::IoError => {
+                operation_action(detail("operation"), detail("cause"))
             }
-            Some("MAX_STORE_BYTES") => "Load less, drop a table or use a new store.",
-            Some("MAX_COMMITS") => {
-                "Use a new store, because this one stays readable but accepts no more commits."
-            }
-            Some("MAX_TABLES") => "Drop a table or use a new store.",
-            Some("MAX_RESULT_BYTES") => {
-                "Narrow the result with WHERE, fewer columns, or LIMIT and OFFSET."
-            }
-            _ => self.code.action(),
-        }
+            _ => None,
+        };
+        chosen.unwrap_or_else(|| self.code.action())
     }
+}
+
+macro_rules! upgrades {
+    ($text:literal) => {
+        concat!($text, "; this upgrades a 1.0 store to format 1.1.")
+    };
+}
+
+fn limit_action(limit: &str) -> Option<&'static str> {
+    Some(match limit {
+        "MAX_LOG_SINCE_CHECKPOINT" => upgrades!(
+            "Wait for a running compaction, or run `boundsdb checkpoint PATH` or call \
+             `Database::checkpoint`, then run again only what was not reported as committed"
+        ),
+        "MAX_HELD_BYTES" => upgrades!(
+            "Wait for a running compaction, or run `boundsdb checkpoint PATH` or call \
+             `Database::checkpoint`; when one transaction alone reports this, load in smaller \
+             ones, and when a checkpoint does not help, drop a table, an index or a view"
+        ),
+        "MAX_CATALOG_BYTES" | "MAX_CATALOG_CHANGES" => upgrades!(
+            "Set a retention limit with `boundsdb retention set PATH`, then preview and compact"
+        ),
+        "MAX_STORE_BYTES" => upgrades!(
+            "Load less or run `boundsdb compact PATH`; when the next commit still reports this, \
+             delete rows or drop a table and run `compact` again, or use a new store"
+        ),
+        "MAX_WORK_BYTES" => "Narrow the statement with WHERE.",
+        "MAX_PINS" => {
+            "Drop a session or reader of this process or call `Database::cancel_pin`; only for a \
+             held pin, while no process has the store open, run `boundsdb pins PATH --cancel ID`."
+        }
+        "MAX_FILES" => upgrades!(
+            "Run `boundsdb compact PATH`, and when the next commit still reports this, drop an \
+             index or a table"
+        ),
+        "MAX_INDEXES" => "Drop an index of the table, then try again.",
+        "MAX_VIEWS" => "Drop a view, then try again.",
+        "MAX_DEPENDENCIES" => "Use a range dependency in place of many keys.",
+        "MAX_GRANTS" | "MAX_GRANT_BYTES" => {
+            "Use a new store, because this one still answers for its grants."
+        }
+        "MAX_SOURCES" => "Reuse the name of a stored source position.",
+        "MAX_COMMITS" => {
+            "Use a new store, because this one stays readable but accepts no more commits."
+        }
+        "MAX_TABLES" => "Drop a table or use a new store.",
+        "MAX_RESULT_BYTES" => "Narrow the result with WHERE, fewer columns, or LIMIT and OFFSET.",
+        _ => return None,
+    })
+}
+
+fn corrupt_action(cause: &str) -> Option<&'static str> {
+    Some(match cause {
+        "store" => upgrades!(
+            "Keep the files and run `boundsdb repair PATH --from BACKUP --to NEW`, which writes \
+             NEW in format 1.1, or restore a copy when no backup exists; when PATH is itself a \
+             backup, keep it and make a new one of the source with `backup` instead"
+        ),
+        "compaction" => upgrades!(
+            "Nothing was published and no commit is lost: reopen, run `boundsdb check PATH`, and \
+             when it is ok run `boundsdb compact PATH` again"
+        ),
+        "copy" => "The damaged store is unchanged; run `repair` again with another backup.",
+        "destination" => "Choose another destination.",
+        _ => return None,
+    })
+}
+
+macro_rules! refused {
+    ($text:literal) => {
+        concat!(
+            $text,
+            "; PATH is unchanged, and a file copy of a backup can also be opened, as a store \
+             that lacks the later commits."
+        )
+    };
+}
+
+fn repair_action(cause: &str) -> Option<&'static str> {
+    Some(match cause {
+        "gap" => refused!(
+            "Supply a backup at or after revision `missing_to`, which only a backup that the \
+             store did not record can hold when that is the named frontier revision"
+        ),
+        "frontier" => refused!("No backup can be joined to what is left of this store"),
+        "ahead" | "diverged" => refused!("Supply a backup that nobody has written to"),
+        "uncertain" => refused!(
+            "Supply an unwritten backup that holds the named revision, which only a backup that \
+             the store did not record can do"
+        ),
+        _ => return None,
+    })
+}
+
+fn operation_action(operation: &str, cause: &str) -> Option<&'static str> {
+    Some(match operation {
+        "pin" => upgrades!(
+            "Reopen the database, look in `pins`, and try again only when the pin is not listed, \
+             because each try of `pins --open` opens a new one"
+        ),
+        "cancel_pin" => {
+            "Reopen the database, and cancel again only when `pins` still lists the pin."
+        }
+        "retention" | "preview" | "checkpoint" => {
+            upgrades!("Reopen the database, then run it again, which is safe")
+        }
+        "compact" => upgrades!(
+            "Reopen the database, then run it again, which is safe; run `compact` without a \
+             preview when the preview is used"
+        ),
+        "grant" => "Reopen the database, then run it again, which is safe.",
+        "backup" if cause == "unrecorded" => {
+            "DEST is a complete copy that the source did not record."
+        }
+        "backup" | "repair" if cause == "unfinished" => {
+            "The destination is unusable and the source holds the same facts: keep every older \
+             backup, fix the cause and run it again with a destination path that does not exist \
+             yet."
+        }
+        _ => return None,
+    })
 }
 
 impl fmt::Display for Error {
@@ -227,6 +354,12 @@ mod tests {
             ("IO_ERROR", 5),
             ("CORRUPT", 5),
             ("UNSUPPORTED_FORMAT", 5),
+            ("HISTORICAL_SESSION", 2),
+            ("SNAPSHOT_EXPIRED", 2),
+            ("ACCESS_WITHDRAWN", 2),
+            ("UNKNOWN_OBJECT", 2),
+            ("PIN_EXPIRED", 5),
+            ("REPAIR_REFUSED", 5),
         ];
         let found: Vec<_> = ErrorCode::ALL
             .iter()
@@ -304,13 +437,15 @@ mod tests {
         let limits = [
             (
                 "MAX_LOG_SINCE_CHECKPOINT",
-                "`boundsdb sql PATH -c \"\"` or call `Database::checkpoint`, then run again only \
+                "`boundsdb checkpoint PATH` or call `Database::checkpoint`, then run again only \
                  what was not reported as committed",
             ),
             (
                 "MAX_STORE_BYTES",
-                "Load less, drop a table or use a new store",
+                "Load less or run `boundsdb compact PATH`",
             ),
+            ("MAX_HELD_BYTES", "load in smaller ones"),
+            ("MAX_CATALOG_BYTES", "Set a retention limit"),
             (
                 "MAX_COMMITS",
                 "Use a new store, because this one stays readable but accepts no more",
@@ -325,6 +460,173 @@ mod tests {
         for (limit, keyword) in limits {
             let error = Error::new(ErrorCode::LimitExceeded, "").with("limit", limit);
             assert!(error.action().contains(keyword), "{limit}");
+        }
+    }
+
+    #[test]
+    fn actions_fit_their_cause() {
+        let upgrade = "this upgrades a 1.0 store to format 1.1";
+        let upgrading = [
+            "boundsdb checkpoint",
+            "boundsdb compact",
+            "retention set",
+            "retention preview",
+            "pins --open",
+            "`backup`",
+        ];
+        // The code, the detail that selects the text, and words of that text alone.
+        let rows: &[(ErrorCode, &str, &str, &str)] = &[
+            (ErrorCode::HistoricalSession, "", "", "Run ROLLBACK"),
+            (ErrorCode::SnapshotExpired, "", "", "SHOW SNAPSHOTS lists"),
+            (ErrorCode::AccessWithdrawn, "", "", "for a new session"),
+            (ErrorCode::UnknownObject, "", "", "for a grant, register it"),
+            (ErrorCode::PinExpired, "", "", "Begin again"),
+            (
+                ErrorCode::LimitExceeded,
+                "limit",
+                "MAX_LOG_SINCE_CHECKPOINT",
+                "run `boundsdb checkpoint PATH`",
+            ),
+            (
+                ErrorCode::LimitExceeded,
+                "limit",
+                "MAX_HELD_BYTES",
+                "load in smaller ones",
+            ),
+            (
+                ErrorCode::LimitExceeded,
+                "limit",
+                "MAX_CATALOG_BYTES",
+                "retention limit",
+            ),
+            (
+                ErrorCode::LimitExceeded,
+                "limit",
+                "MAX_STORE_BYTES",
+                "Load less",
+            ),
+            (
+                ErrorCode::LimitExceeded,
+                "limit",
+                "MAX_WORK_BYTES",
+                "with WHERE",
+            ),
+            (ErrorCode::LimitExceeded, "limit", "MAX_PINS", "cancel_pin"),
+            (
+                ErrorCode::LimitExceeded,
+                "limit",
+                "MAX_FILES",
+                "drop an index or a table",
+            ),
+            (
+                ErrorCode::LimitExceeded,
+                "limit",
+                "MAX_INDEXES",
+                "Drop an index of the table",
+            ),
+            (
+                ErrorCode::LimitExceeded,
+                "limit",
+                "MAX_VIEWS",
+                "Drop a view",
+            ),
+            (
+                ErrorCode::LimitExceeded,
+                "limit",
+                "MAX_DEPENDENCIES",
+                "range dependency",
+            ),
+            (
+                ErrorCode::LimitExceeded,
+                "limit",
+                "MAX_GRANTS",
+                "answers for its grants",
+            ),
+            (
+                ErrorCode::LimitExceeded,
+                "limit",
+                "MAX_SOURCES",
+                "Reuse the name",
+            ),
+            (ErrorCode::Corrupt, "cause", "store", "boundsdb repair PATH"),
+            (
+                ErrorCode::Corrupt,
+                "cause",
+                "compaction",
+                "Nothing was published",
+            ),
+            (ErrorCode::Corrupt, "cause", "copy", "with another backup"),
+            (
+                ErrorCode::Corrupt,
+                "cause",
+                "destination",
+                "another destination",
+            ),
+            (ErrorCode::IoError, "operation", "pin", "pins --open"),
+            (
+                ErrorCode::IoError,
+                "operation",
+                "cancel_pin",
+                "cancel again",
+            ),
+            (
+                ErrorCode::ReadOnly,
+                "operation",
+                "retention",
+                "run it again, which is safe",
+            ),
+            (
+                ErrorCode::CommitUnknown,
+                "operation",
+                "compact",
+                "run `compact` without a preview",
+            ),
+            (
+                ErrorCode::IoError,
+                "operation",
+                "grant",
+                "run it again, which is safe",
+            ),
+            (ErrorCode::RepairRefused, "cause", "gap", "`missing_to`"),
+            (
+                ErrorCode::RepairRefused,
+                "cause",
+                "frontier",
+                "No backup can be joined",
+            ),
+            (
+                ErrorCode::RepairRefused,
+                "cause",
+                "diverged",
+                "nobody has written to",
+            ),
+            (
+                ErrorCode::RepairRefused,
+                "cause",
+                "uncertain",
+                "Supply an unwritten backup",
+            ),
+        ];
+        let mut found = HashSet::new();
+        for &(code, key, value, words) in rows {
+            let mut error = Error::new(code, "");
+            if !key.is_empty() {
+                error = error.with(key, value);
+                assert_ne!(error.action(), code.action(), "{value}");
+            }
+            let action = error.action().to_owned();
+            assert!(action.contains(words), "{value}: {action}");
+            if upgrading.iter().any(|command| action.contains(command)) {
+                assert!(action.contains(upgrade), "{action}");
+            }
+            assert!(found.insert(action.clone()), "{action}");
+        }
+        for (cause, keyword) in [
+            ("unfinished", "does not exist yet"),
+            ("unrecorded", "complete copy"),
+        ] {
+            let error = Error::new(ErrorCode::IoError, "").with("operation", "backup");
+            assert!(error.with("cause", cause).action().contains(keyword));
         }
     }
 }

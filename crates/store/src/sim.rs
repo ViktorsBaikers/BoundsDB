@@ -25,6 +25,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use boundsdb_types::sha256;
 
@@ -558,6 +559,8 @@ struct State {
     unsaved: bool,
     /// The questions that are answered before one fails.
     question: Option<usize>,
+    /// What `now` answers, from 1970-01-01.
+    now: Option<Duration>,
 }
 
 impl State {
@@ -666,6 +669,11 @@ impl Sim {
         let disk = &mut sim.state().disk;
         (disk.clock, disk.inodes) = (first, first);
         sim.clone()
+    }
+
+    /// Sets what `now` answers from here on; it moves only by this.
+    pub fn set_time(&self, since_1970: Duration) {
+        self.state().now = Some(since_1970);
     }
 
     /// From now on the change time moves only when the store waits.
@@ -939,6 +947,12 @@ impl Sim {
 }
 
 impl Vfs for Sim {
+    fn now(&self) -> SystemTime {
+        // 2026-01-01, so that stores written by tests do not depend on the day.
+        let unset = Duration::from_secs(1_767_225_600);
+        UNIX_EPOCH + self.state().now.unwrap_or(unset)
+    }
+
     /// Only absolute paths without links exist here.
     fn resolve(&self, path: &Path) -> io::Result<PathBuf> {
         let state = self.run("resolve", path)?;

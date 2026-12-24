@@ -2,19 +2,28 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub mod access;
 mod compare;
 mod ddl;
+mod evolve;
 mod expr;
+mod index;
 mod insert;
 pub mod plan;
 mod select;
+mod snapshot;
+mod update;
+mod view;
 
 use boundsdb_catalog::Catalog;
 use boundsdb_syntax::Parsed;
 use boundsdb_syntax::ast::Statement;
 use boundsdb_types::{Error, ErrorCode, Span};
 pub use compare::{ComparisonPlan, bind_comparison};
-pub use plan::{Aggregate, InsertPlan, Plan, QueryPlan, Reference, SortKey, explain, references};
+pub use plan::{
+    Aggregate, ConflictPlan, EXCLUDED, InsertPlan, Plan, QueryPlan, Reference, SortKey, UpdatePlan,
+    explain, references,
+};
 
 fn at(code: ErrorCode, message: impl Into<String>, span: Span) -> Error {
     let mut error = Error::new(code, message);
@@ -49,7 +58,34 @@ pub fn bind(parsed: &Parsed, catalog: &Catalog) -> Result<Plan, Error> {
         Statement::Explain(query) => Plan::Explain(Box::new(select::bind_select(query, catalog)?)),
         Statement::Select(query) => Plan::Query(Box::new(select::bind_select(query, catalog)?)),
         Statement::Insert(statement) => Plan::Insert(insert::bind_insert(statement, catalog)?),
+        Statement::Update(statement) => Plan::Update(update::bind_update(statement, catalog)?),
+        Statement::Delete(statement) => {
+            Plan::Delete(Box::new(update::bind_delete(statement, catalog)?))
+        }
+        Statement::AddColumn { table, column } => {
+            Plan::Change(evolve::add_column(table, column, catalog)?)
+        }
+        Statement::AlterColumn {
+            table,
+            column,
+            action,
+        } => Plan::Change(evolve::alter_column(table, column, action, catalog)?),
+        Statement::CreateIndex {
+            unique,
+            name,
+            table,
+            columns,
+        } => Plan::Change(index::create_index(*unique, name, table, columns, catalog)?),
+        Statement::DropIndex { name } => Plan::Change(index::drop_index(name, catalog)?),
+        Statement::CreateView { name, query, text } => {
+            Plan::Change(view::create_view(name, query, text, catalog)?)
+        }
+        Statement::DropView { name } => Plan::Change(view::drop_view(name, catalog)?),
+        Statement::ShowSnapshots { limit, offset } => {
+            snapshot::bind_show(limit.as_ref(), offset.as_ref())?
+        }
         Statement::Begin { id } => Plan::Begin(*id),
+        Statement::BeginAt { revision } => Plan::BeginAt(*revision),
         Statement::Commit => Plan::Commit,
         Statement::Rollback => Plan::Rollback,
     })

@@ -152,7 +152,7 @@ fn element(c: &mut Cursor<'_>, table: &mut CreateTable) -> Result<(), Error> {
     }
     let column = name(c)?;
     let data_type = data_type(c)?;
-    let mut nullability = None;
+    let (mut nullability, mut default) = (None, None);
     loop {
         refuse_mode(c)?;
         if c.is("not") || c.is("null") {
@@ -170,15 +170,15 @@ fn element(c: &mut Cursor<'_>, table: &mut CreateTable) -> Result<(), Error> {
             add_key(c, table, false, vec![column.clone()])?;
         } else if c.is("check") {
             add_check(c, table)?;
-        } else if [
-            "default",
-            "references",
-            "constraint",
-            "collate",
-            "generated",
-        ]
-        .iter()
-        .any(|word| c.is(word))
+        } else if c.is("default") {
+            if default.is_some() {
+                return Err(c.syntax("a default is stated twice"));
+            }
+            c.advance();
+            default = Some(expression(c)?);
+        } else if ["references", "constraint", "collate", "generated"]
+            .iter()
+            .any(|word| c.is(word))
         {
             return Err(c.unsupported("this column clause"));
         } else {
@@ -189,6 +189,7 @@ fn element(c: &mut Cursor<'_>, table: &mut CreateTable) -> Result<(), Error> {
         name: column,
         data_type,
         not_null: nullability == Some(true),
+        default,
     });
     Ok(())
 }

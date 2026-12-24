@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use boundsdb::{
-    Database, DatabaseId, Error, ErrorCode, NoticeKind, Outcome, StoreLimits, TransactionId, Value,
+    Database, DatabaseId, Error, ErrorCode, NoticeKind, Outcome, Revision, StoreLimits,
+    TransactionId, Value,
 };
 use boundsdb_catalog::Change;
 use boundsdb_store::StdVfs;
@@ -146,49 +147,6 @@ fn open_files(files: &Files) -> Result<Database, Error> {
     opened
 }
 
-/// Writes a golden store. The one that is not closed is then damaged in three
-/// ways that lose nothing and opened once, so that its `notices` file holds a
-/// record of each kind.
-fn write_store(path: &Path, fill: u8, closed: bool) {
-    let database = Database::init_with(
-        path,
-        Arc::new(StdVfs),
-        StoreLimits::default(),
-        DatabaseId([fill; 16]),
-    )
-    .unwrap();
-    let mut session = database.session();
-    for (n, statements) in (1..).zip(SCRIPT) {
-        session.begin(Some(identity(n))).unwrap();
-        for sql in statements {
-            let run = session.execute(sql, &[]);
-            run.unwrap_or_else(|error| panic!("{sql}: {error}"));
-        }
-        session.commit().unwrap();
-    }
-    drop(session);
-    if closed {
-        return database.close().unwrap();
-    }
-    drop(database);
-    let edit = |name: &str, edit: &dyn Fn(&mut Vec<u8>)| {
-        let mut bytes = fs::read(path.join(name)).unwrap();
-        edit(&mut bytes);
-        fs::write(path.join(name), bytes).unwrap();
-    };
-    // Sequence 9 is the newest record, and one frame follows the other one.
-    edit("frontier-1", &|bytes| bytes[40] ^= 1);
-    edit(LOG, &|bytes| bytes.extend_from_slice(b"torn!"));
-    edit("notices", &|bytes| bytes[8] ^= 1);
-    let database = Database::open(path).unwrap();
-    let kinds: Vec<_> = database.notices().iter().map(|n| n.kind).collect();
-    use NoticeKind::{FrontierRecordDamaged, NoticesDamaged, TailDiscarded};
-    assert_eq!(
-        kinds,
-        [NoticesDamaged, FrontierRecordDamaged, TailDiscarded]
-    );
-}
-
 fn quoted(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
@@ -269,21 +227,30 @@ fn expected() -> Vec<&'static str> {
 }
 
 #[test]
-fn writer_matches_golden_bytes() {
-    let temp = Temp::new("writer");
+fn init_still_writes_1_0_bytes() {
+    let temp = Temp::new("init");
     for (store, fill, closed) in STORES {
         let path = temp.0.join(store);
-        write_store(&path, fill, closed);
+        let (vfs, limits) = (Arc::new(StdVfs), StoreLimits::default());
+        drop(Database::init_with(&path, vfs, limits, DatabaseId([fill; 16])).unwrap());
         let (written, golden) = (files(&path), files(&golden(store)));
-        assert!(
-            written.keys().eq(golden.keys()),
-            "{store}: {:?}",
-            written.keys()
-        );
-        for (name, bytes) in &written {
-            let same = bytes.iter().zip(&golden[name]).take_while(|(a, b)| a == b);
-            let at = same.count();
-            assert!(*bytes == golden[name], "{store}/{name} differs at {at}");
+        // What no later commit changes: the slots of a store that was not closed,
+        // the header of the log and a record of notices that holds none.
+        let same: &[&str] = if closed {
+            &["notices"]
+        } else {
+            &["boot-0", "boot-1"]
+        };
+        for &name in same {
+            assert_eq!(written[name], golden[name], "{store}/{name}");
+        }
+        // `init` writes every file but a checkpoint.
+        let expected = golden.keys().filter(|&name| name != CHECKPOINT);
+        assert!(written.keys().eq(expected), "{store}: {:?}", written.keys());
+        assert_eq!(written[LOG], golden[LOG][..96], "{store}");
+        for name in ["frontier-0", "frontier-1"] {
+            assert_eq!(written[name].len(), golden[name].len(), "{store}/{name}");
+            assert_eq!(written[name][..16], golden[name][..16], "{store}/{name}");
         }
     }
 }
@@ -305,6 +272,28 @@ fn golden_stores_return_expected_facts() {
         }
         assert!(files(&path) == original, "{store}: an open changed a byte");
     }
+}
+
+/// A 1.0 store that was closed answers from its log, not from its checkpoint.
+#[test]
+fn a_golden_1_0_store_answers_an_early_revision() {
+    let database = open_files(&files(&golden("closed"))).unwrap();
+    let mut session = database.session();
+    session.begin_at(Revision(2)).unwrap();
+    let mut rows = |sql: &str| {
+        let Ok(Outcome::Rows(rows)) = session.execute(sql, &[]) else {
+            panic!("{sql}");
+        };
+        rows.rows
+    };
+    let text = |text: &str| Value::Text(text.into());
+    assert_eq!(rows("SELECT x FROM gone"), [[Value::BigInt(7)]]);
+    let items = rows("SELECT code, old, qty FROM items ORDER BY code");
+    let expected = [
+        [text("ab"), text("first"), Value::BigInt(5)],
+        [text("cd"), Value::Null, Value::BigInt(0)],
+    ];
+    assert_eq!(items, expected);
 }
 
 #[test]
@@ -628,13 +617,19 @@ fn valid_digest_with_hostile_content_is_corrupt() {
                     let mut files = original.clone();
                     files.get_mut(name).unwrap()[at] ^= flip;
                     reseal(&mut files);
+                    // Minor 1 and feature bit 1 occur only together.
+                    let half = name.starts_with("boot-") && [10, 12].contains(&at) && flip == 1;
                     match open_files(&files) {
                         Err(error) => {
                             let known = [ErrorCode::Corrupt, ErrorCode::UnsupportedFormat];
                             assert!(known.contains(&error.code), "{name} byte {at}: {error}");
+                            if half {
+                                assert_eq!(error.code, ErrorCode::Corrupt, "{name} {at}: {error}");
+                            }
                             refused += 1;
                         }
                         Ok(database) => {
+                            assert!(!half, "{name} byte {at}: a half activated slot opened");
                             use_every_table(&database);
                             opened += 1;
                         }
@@ -786,6 +781,16 @@ fn checkpointed(check: &[u8]) -> Files {
     files
 }
 
+/// A store whose log and checkpoint both hold `check`: a checkpoint is compared
+/// with the log at open.
+fn checkpoint_of(check: &[u8]) -> Files {
+    let sim = disk(&one_frame(1, &two_columns(check)));
+    let database = open_in(&sim).unwrap();
+    database.checkpoint().unwrap();
+    drop(database);
+    sim.files(Path::new("/db"))
+}
+
 #[test]
 fn ill_typed_check_is_corrupt() {
     let of = |code: u8| [code, 0, 0];
@@ -836,7 +841,7 @@ fn ill_typed_check_is_corrupt() {
             null(BIGINT),
         ),
     ] {
-        for files in [one_frame(1, &two_columns(&sound)), checkpointed(&sound)] {
+        for files in [one_frame(1, &two_columns(&sound)), checkpoint_of(&sound)] {
             open_files(&files).unwrap_or_else(|error| panic!("{sound:?}: {error}"));
         }
     }

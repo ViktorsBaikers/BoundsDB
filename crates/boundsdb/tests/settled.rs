@@ -1028,6 +1028,9 @@ mod moved {
     }
 
     impl Vfs for Watch {
+        fn now(&self) -> std::time::SystemTime {
+            StdVfs.now()
+        }
         fn resolve(&self, path: &Path) -> io::Result<PathBuf> {
             StdVfs.resolve(path)
         }

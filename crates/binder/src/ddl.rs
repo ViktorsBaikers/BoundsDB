@@ -2,10 +2,10 @@ use boundsdb_catalog::{Catalog, Change, Check, ColumnDef, Key, Table};
 use boundsdb_syntax::ast::{CreateTable, Name};
 use boundsdb_types::{ConstraintId, Error, ErrorCode, FieldId, Span, TableId, limit_exceeded};
 
-use crate::at;
 use crate::expr::Binder;
 use crate::plan::Plan;
 use crate::select::find_table;
+use crate::{at, evolve};
 
 /// The next ID of the counter that tables and constraints share.
 fn take(next: &mut u32, span: Span) -> Result<u32, Error> {
@@ -42,11 +42,15 @@ pub(crate) fn create_table(create: &CreateTable, catalog: &Catalog) -> Result<Ch
             return Err(at(ErrorCode::DuplicateName, message, column.name.span)
                 .with("columns", &column.name.text));
         }
+        let default = column.default.as_ref();
+        let default = default.map(|source| evolve::default_value(source, column.data_type));
         table.columns.push(ColumnDef {
             id: FieldId(id),
             name: column.name.text.clone(),
             data_type: column.data_type,
             nullable: !column.not_null,
+            default: default.transpose()?,
+            missing: None,
         });
     }
     for key in &create.keys {

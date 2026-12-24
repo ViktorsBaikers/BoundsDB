@@ -219,7 +219,7 @@ fn errors_use_registered_exit_codes() {
     let db = store(&temp);
     let sql = |text: &str, code| refused(&["sql", &db, "-c", text], code);
     sql("SELEC 1", ErrorCode::SyntaxError);
-    sql("DELETE FROM usage", ErrorCode::Unsupported);
+    sql("TRUNCATE usage", ErrorCode::Unsupported);
     reads(&db, &["sql", &db, "-c", "SHOW TABLES"], "usage");
     sql("SELECT units FROM nowhere", ErrorCode::UnknownTable);
     sql("CREATE TABLE usage (a TEXT)", ErrorCode::DuplicateName);

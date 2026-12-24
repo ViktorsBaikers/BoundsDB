@@ -1,20 +1,29 @@
 use boundsdb_catalog::{Catalog, Change};
 use boundsdb_types::expr::sum_type;
 use boundsdb_types::{
-    AggregateFunction, Column, DataType, Error, ErrorCode, Expr, ExprKind, FieldId, Span, TableId,
-    TransactionId, Value, limit_exceeded, limits,
+    AggregateFunction, Column, DataType, Error, ErrorCode, Expr, ExprKind, FieldId, Revision, Span,
+    TableId, TransactionId, Value, limit_exceeded, limits,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Plan {
-    /// `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE`.
+    /// `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE` and the other catalog statements.
     Change(Change),
     ShowTables,
     Describe(TableId),
     Explain(Box<QueryPlan>),
     Query(Box<QueryPlan>),
     Insert(InsertPlan),
+    Update(UpdatePlan),
+    /// The rows to remove, as a query without outputs.
+    Delete(Box<QueryPlan>),
+    ShowSnapshots {
+        limit: Option<Expr>,
+        offset: Option<Expr>,
+    },
     Begin(Option<TransactionId>),
+    /// `BEGIN AS OF SNAPSHOT`.
+    BeginAt(Revision),
     Commit,
     Rollback,
 }
@@ -40,6 +49,9 @@ pub struct SortKey {
 /// read from the table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryPlan {
+    /// The query of a view, whose result rows this query reads as the columns 1, 2
+    /// and so on in their order.
+    pub source: Option<Box<QueryPlan>>,
     pub table: TableId,
     pub columns: Vec<Column>,
     pub filter: Option<Expr>,
@@ -80,8 +92,20 @@ impl QueryPlan {
             order: Vec::new(),
             limit: None,
             offset: None,
+            source: None,
             spans: Spans::default(),
         }
+    }
+
+    /// The columns that the expressions of this plan read, without repeats.
+    pub fn fields(&self) -> Vec<FieldId> {
+        let mut fields = Vec::new();
+        for input in self.inputs() {
+            read(input, &mut fields);
+        }
+        fields.sort_unstable();
+        fields.dedup();
+        fields
     }
 
     /// Whether rows are gathered into groups before the outputs are read.
@@ -139,6 +163,30 @@ pub struct InsertPlan {
     pub rows: Vec<Vec<Expr>>,
     /// Where each row stands in the statement.
     pub spans: Vec<Span>,
+    /// The query of `INSERT ... SELECT`, in place of rows.
+    pub query: Option<Box<QueryPlan>>,
+    pub conflict: Option<ConflictPlan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdatePlan {
+    /// The assigned columns.
+    pub fields: Vec<FieldId>,
+    /// The rows to change, with the new value of each assigned column as an
+    /// output, read from the row as the statement found it.
+    pub scan: Box<QueryPlan>,
+}
+
+/// Added to a field ID in an expression of `ON CONFLICT DO UPDATE`, it reads that
+/// column of the new row, as `excluded.column` does, in place of the stored one.
+pub const EXCLUDED: u32 = 1 << 31;
+
+/// `ON CONFLICT (columns) DO UPDATE SET ...`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictPlan {
+    /// The columns of the key or unique index that the statement names.
+    pub target: Vec<FieldId>,
+    pub assignments: Vec<(FieldId, Expr)>,
 }
 
 /// An object that a plan reads or writes: a table, or one of its columns.
@@ -149,17 +197,27 @@ pub struct Reference {
     pub field: Option<(FieldId, DataType, bool)>,
 }
 
+/// Adds the columns that `input` reads.
+fn read(input: &Expr, fields: &mut Vec<FieldId>) {
+    input.visit(&mut |node| {
+        if let ExprKind::Field(field) = node.kind {
+            fields.push(field);
+        }
+    });
+}
+
 /// Every table and column the plan resolved, in resolution order.
 pub fn references(plan: &Plan, catalog: &Catalog) -> Vec<Reference> {
     let mut fields = Vec::new();
     let table = match plan {
         Plan::Query(query) | Plan::Explain(query) => {
+            // What the outer query of a view reads are positions, not fields.
+            let mut query = &**query;
+            while let Some(source) = &query.source {
+                query = source;
+            }
             for input in query.inputs() {
-                input.visit(&mut |node| {
-                    if let ExprKind::Field(field) = node.kind {
-                        fields.push(field);
-                    }
-                });
+                read(input, &mut fields);
             }
             query.table
         }
@@ -167,9 +225,26 @@ pub fn references(plan: &Plan, catalog: &Catalog) -> Vec<Reference> {
             fields.clone_from(&insert.targets);
             insert.table
         }
+        Plan::Update(update) => {
+            fields.clone_from(&update.fields);
+            for input in update.scan.inputs() {
+                read(input, &mut fields);
+            }
+            update.scan.table
+        }
+        Plan::Delete(scan) => {
+            if let Some(input) = &scan.filter {
+                read(input, &mut fields);
+            }
+            scan.table
+        }
         Plan::Describe(table) => *table,
         Plan::Change(Change::CreateTable { .. })
+        | Plan::Change(Change::CreateIndex(_) | Change::CreateView(_))
+        | Plan::Change(Change::DropIndex(_) | Change::DropView(_))
         | Plan::ShowTables
+        | Plan::ShowSnapshots { .. }
+        | Plan::BeginAt(_)
         | Plan::Begin(_)
         | Plan::Commit
         | Plan::Rollback => return Vec::new(),
@@ -177,7 +252,9 @@ pub fn references(plan: &Plan, catalog: &Catalog) -> Vec<Reference> {
             Change::DropTable(table)
             | Change::RenameTable(table, _)
             | Change::RenameColumn(table, ..)
-            | Change::DropColumn(table, _),
+            | Change::DropColumn(table, _)
+            | Change::AddColumn { table, .. }
+            | Change::ColumnState { table, .. },
         ) => *table,
     };
     if let Plan::Change(Change::RenameColumn(_, field, _) | Change::DropColumn(_, field)) = plan {
@@ -203,14 +280,25 @@ pub fn explain(
 ) -> Result<(Vec<Column>, Vec<Vec<Value>>), Error> {
     let table = catalog.table(plan.table);
     let table = table.ok_or_else(|| Error::new(ErrorCode::UnknownTable, "the table is gone"))?;
-    let stored = |field| match table.column_by_id(field) {
-        Some(column) => column.name.clone(),
-        None => format!("field {field}"),
+    let stored = |field: FieldId| {
+        let column = match &plan.source {
+            Some(source) => source.columns.get(field.0 as usize - 1),
+            None => {
+                return match table.column_by_id(field) {
+                    Some(column) => column.name.clone(),
+                    None => format!("field {field}"),
+                };
+            }
+        };
+        column.map_or_else(|| format!("field {field}"), |column| column.name.clone())
     };
     let grouped = |field: FieldId| format!("#{}", field.0);
     let read: &dyn Fn(FieldId) -> String = if plan.grouped() { &grouped } else { &stored };
     let mut steps = Steps::default();
-    steps.add("scan", table.name.clone())?;
+    match &plan.source {
+        Some(source) => steps.rows = explain(source, catalog)?.1,
+        None => steps.add("scan", table.name.clone())?,
+    }
     if let Some(filter) = &plan.filter {
         let mut detail = String::new();
         filter.render(&mut detail, &stored);

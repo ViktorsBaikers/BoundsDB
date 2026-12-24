@@ -555,8 +555,31 @@ fn later_forms_are_refused_with_span() {
             "AS OF SNAPSHOT",
         ),
         ("EXPLAIN SELECT i FROM t AS OF SNAPSHOT 3", "AS OF SNAPSHOT"),
-        ("BEGIN AS OF SNAPSHOT 3", "AS OF SNAPSHOT"),
-        ("BEGIN TRANSACTION AS OF SNAPSHOT 3", "AS OF SNAPSHOT"),
+        ("UPDATE t SET i = 1 FROM only", "FROM"),
+        ("DELETE FROM t USING only", "USING"),
+        ("INSERT INTO t (i) VALUES (1) ON CONFLICT DO NOTHING", "DO"),
+        (
+            "INSERT INTO t (i) VALUES (1) ON CONFLICT (i) DO NOTHING",
+            "NOTHING",
+        ),
+        (
+            "INSERT INTO t (i) VALUES (1) ON CONFLICT ON CONSTRAINT k DO NOTHING",
+            "ON",
+        ),
+        ("UPDATE t SET i = 1 RETURNING i", "RETURNING"),
+        ("SET a = 1", "SET"),
+        ("UPDATE t AS a SET i = 1", "AS"),
+        ("UPDATE t SET i = DEFAULT", "DEFAULT"),
+        ("UPDATE ONLY t SET i = 1", "ONLY"),
+        ("DELETE FROM ONLY t", "ONLY"),
+        (
+            "INSERT INTO t (i) VALUES (1) ON CONFLICT (i) DO UPDATE SET i = 1 WHERE t.i = 1",
+            "WHERE",
+        ),
+        ("CREATE INDEX x ON t (i DESC)", "DESC"),
+        ("CREATE INDEX IF NOT EXISTS x ON t (i)", "IF"),
+        ("ALTER TABLE t ADD COLUMN d BIGINT UNIQUE", "UNIQUE"),
+        ("ALTER TABLE t ALTER COLUMN i DROP NOT NULL", "NOT"),
         ("CREATE TABLE u (i BIGINT, INDEX (i))", "INDEX"),
         ("CREATE TABLE u (i BIGINT, KEY (i))", "KEY"),
         (
@@ -594,6 +617,11 @@ fn later_forms_are_refused_with_span() {
             "{sql}"
         );
     }
+    // The `ON` of `ON CONSTRAINT`, not the one before `CONFLICT`.
+    let sql = "INSERT INTO t (i) VALUES (1) ON CONFLICT ON CONSTRAINT k DO NOTHING";
+    let error = store.try_run(sql, &[]).unwrap_err();
+    let second = sql.rfind("ON CONSTRAINT").map(|at| at as u64);
+    assert_eq!(error.span.map(|span| span.start), second);
     // The same words are names where nothing makes them a later form.
     for sql in [
         "SELECT i AS of FROM t",
@@ -617,6 +645,9 @@ fn later_forms_are_refused_with_span() {
     ] {
         store.try_run(sql, &[]).expect(sql);
     }
+    let database = store.database.as_ref().unwrap();
+    let update = database.session().execute("UPDATE only SET i = 1", &[]);
+    update.expect("`only` names a table");
     for sql in [
         "SELECT i FROM t of snapshot",
         "SELECT i FROM t window w",

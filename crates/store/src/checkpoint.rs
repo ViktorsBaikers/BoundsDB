@@ -1,22 +1,28 @@
 //! The checkpoint file: the whole state at one revision, so that an open
 //! applies only the frames after it.
 
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::fmt::Display;
 use std::io::{self, ErrorKind};
-use std::ops::Range;
 use std::path::Path;
+use std::sync::MutexGuard;
 
-use boundsdb_catalog::{Change, Table};
-use boundsdb_types::{DatabaseId, Error, ErrorCode, Revision, Sha256, TransactionId, limits};
+use boundsdb_catalog::{Catalog, Change, Table};
+use boundsdb_types::{
+    DatabaseId, Error, ErrorCode, Revision, Sha256, TransactionId, Value, limits,
+};
 use boundsdb_wal::{FRONTIER_BYTES, LOG_HEADER_BYTES, MAX_BATCH, Op, RowBlock, field, ops};
 
 use crate::boot::{BOOT_BYTES, Boot};
-use crate::commit::{REPLACED, ends_with};
+use crate::commit::{REPLACED, Writer, ends_with};
 use crate::open::{
     BOOT, FRONTIER, LOG, TMP_BOOT, boot_slot, corrupt, frontier_record, names_checkpoint, probe,
     remove_if_there, replace, space_advice, sync_dir, unreadable, write_error,
 };
-use crate::replay::{Identities, Mark, from_checkpoint};
+use crate::replay::{Identities, Mark};
 use crate::settled::PLACE;
+use crate::version::{self, Stored, value_of};
 use crate::vfs::keep_owner_and_mode;
 use crate::{Root, Store, Vfs, VfsFile};
 
@@ -31,57 +37,55 @@ pub(crate) fn name(generation: u64) -> String {
     format!("{PREFIX}{generation:016x}")
 }
 
-/// Rows that go into one `InsertRows`: ranges of rows of stored blocks, whose
-/// row IDs follow each other.
-struct Chunk<'a> {
+/// The rows that go into one `InsertRows`, whose row IDs follow each other.
+struct Chunk {
     first_row_id: u64,
     rows: usize,
     bytes: usize,
-    pieces: Vec<(&'a RowBlock, Range<usize>)>,
 }
 
-/// Where the live columns of `table` stand in the rows of `block`.
-fn positions(table: &Table, block: &RowBlock) -> Result<Vec<usize>, Error> {
-    let live = table.columns.iter().map(|column| {
-        let at = block.fields.binary_search(&column.id);
-        at.map_err(|_| Error::new(ErrorCode::Corrupt, "a row lacks a column of its table"))
-    });
-    live.collect()
+/// Gives `each` value of a stored row as the columns of `table` hold it.
+fn live(table: &Table, stored: Stored<'_>, mut each: impl FnMut(&Value)) {
+    if version::matches(table, stored.fields(), stored.types()) {
+        stored.values().iter().for_each(each);
+        return;
+    }
+    let columns = table.columns.iter();
+    columns.for_each(|column| each(&value_of(stored.row(), column)));
+}
+
+/// The live rows of a table at the head of `root`, in row order.
+fn rows_of<'a>(root: &'a Root, table: &Table) -> impl Iterator<Item = (u64, Stored<'a>)> {
+    let head = root.head();
+    let data = root.data(table.id).into_iter();
+    data.flat_map(move |data| data.visible(head))
 }
 
 /// The rows of a table as full blocks, so that loading them never charges more
 /// than the blocks that the writer held.
-fn chunks<'a>(root: &'a Root, table: &Table) -> Result<Vec<Chunk<'a>>, Error> {
+fn chunks(root: &Root, table: &Table) -> Vec<Chunk> {
     let header = RowBlock::header_len(table.columns.len());
-    let mut chunks: Vec<Chunk<'a>> = Vec::new();
-    for block in root.blocks(table.id) {
-        let at = positions(table, block)?;
-        for (index, row) in block.values.chunks_exact(block.fields.len()).enumerate() {
-            let size: usize = at.iter().map(|&p| row[p].encoded_len()).sum();
-            let id = block.first_row_id + index as u64;
-            let full = chunks.last().is_none_or(|chunk| {
-                chunk.rows == MAX_BATCH
-                    || chunk.first_row_id + chunk.rows as u64 != id
-                    || header + chunk.bytes + size > limits::MAX_TRANSACTION_BYTES
-            });
-            if full {
-                chunks.push(Chunk {
-                    first_row_id: id,
-                    rows: 0,
-                    bytes: 0,
-                    pieces: Vec::new(),
-                });
+    let mut chunks: Vec<Chunk> = Vec::new();
+    for (id, row) in rows_of(root, table) {
+        let mut size = 0;
+        live(table, row, |value| size += value.encoded_len());
+        match chunks.last_mut() {
+            Some(chunk)
+                if chunk.rows < MAX_BATCH
+                    && chunk.first_row_id + chunk.rows as u64 == id
+                    && header + chunk.bytes + size <= limits::MAX_TRANSACTION_BYTES =>
+            {
+                chunk.rows += 1;
+                chunk.bytes += size;
             }
-            let chunk = chunks.last_mut().expect("one was pushed");
-            chunk.rows += 1;
-            chunk.bytes += size;
-            match chunk.pieces.last_mut() {
-                Some((last, rows)) if std::ptr::eq(*last, &**block) => rows.end = index + 1,
-                _ => chunk.pieces.push((block, index..index + 1)),
-            }
+            _ => chunks.push(Chunk {
+                first_row_id: id,
+                rows: 1,
+                bytes: size,
+            }),
         }
     }
-    Ok(chunks)
+    chunks
 }
 
 /// The file being written and the digest of what went into it.
@@ -107,21 +111,21 @@ impl Out<'_> {
 
     /// The `InsertRows` of one chunk with the values of the live columns only,
     /// encoded from where they are stored.
-    fn rows(&mut self, table: &Table, chunk: &Chunk<'_>) -> io::Result<()> {
+    fn rows<'a>(
+        &mut self,
+        table: &Table,
+        chunk: &Chunk,
+        stored: &mut impl Iterator<Item = (u64, Stored<'a>)>,
+    ) -> io::Result<()> {
         let columns = table.columns.iter().map(|c| (c.id, c.data_type));
         let mut bytes = Vec::new();
         let (first, rows) = (chunk.first_row_id, chunk.rows);
         ops::encode_rows_prefix(table.id, first, columns, rows, chunk.bytes, &mut bytes);
-        for (block, rows) in &chunk.pieces {
-            let at = positions(table, block).map_err(invalid)?;
-            let width = block.fields.len();
-            let rows = &block.values[rows.start * width..rows.end * width];
-            for row in rows.chunks_exact(width) {
-                at.iter().for_each(|&p| row[p].encode(&mut bytes));
-                if bytes.len() >= PIECE {
-                    self.put(&bytes)?;
-                    bytes.clear();
-                }
+        for (_, row) in stored.take(chunk.rows) {
+            live(table, row, |value| value.encode(&mut bytes));
+            if bytes.len() >= PIECE {
+                self.put(&bytes)?;
+                bytes.clear();
             }
         }
         self.put(&bytes)
@@ -130,10 +134,6 @@ impl Out<'_> {
 
 /// The bytes that a checkpoint is written and read in.
 pub(crate) const PIECE: usize = 1 << 20;
-
-fn invalid(error: Error) -> io::Error {
-    io::Error::new(ErrorKind::InvalidData, error.message)
-}
 
 /// Writes the checkpoint that `slot` will name into `file` and fills in its
 /// length and digest. `identities` are in ascending revision.
@@ -148,7 +148,7 @@ fn encode(
     let mut tables = Vec::new();
     let mut count = 1 + identities.len().div_ceil(MAX_BATCH);
     for table in catalog.tables() {
-        let chunks = chunks(root, table).map_err(invalid)?;
+        let chunks = chunks(root, table);
         count += 1 + chunks.len();
         tables.push((table, chunks));
     }
@@ -177,8 +177,9 @@ fn encode(
             table: Table::clone(table),
             next_row_id: root.next_row_id(table.id),
         }))?;
+        let mut stored = rows_of(root, table);
         for chunk in &chunks {
-            out.rows(table, chunk)?;
+            out.rows(table, chunk, &mut stored)?;
         }
     }
     for pairs in identities.chunks(MAX_BATCH) {
@@ -192,27 +193,28 @@ fn encode(
     Ok(())
 }
 
-/// The state of a checkpoint and where it stands in the log.
+/// Where a checkpoint stands in the log, and with its state its counters and identities.
 pub(crate) type Loaded = (Mark, Option<(Root, Identities)>);
 
-/// Verifies the file `name`, which holds what `slot` names, and with
-/// `max_bytes` loads its state.
-pub(crate) fn load(
+/// The operations of a checkpoint, read one at a time.
+struct Operations {
+    file: Box<dyn VfsFile>,
+    at: u64,
+    end: u64,
+    left: u64,
+}
+
+/// Verifies the file `name`, which holds what `slot` names, and returns where it
+/// stands in the log and its operations.
+fn verified(
     vfs: &dyn Vfs,
     dir: &Path,
     name: &str,
     slot: &Boot,
-    max_bytes: Option<u64>,
-) -> Result<Loaded, Error> {
-    let name = name.to_owned();
-    let bad = |what: &str| corrupt(&name, what);
-    let failed = |error: io::Error| match error.kind() {
-        ErrorKind::NotFound | ErrorKind::InvalidData | ErrorKind::UnexpectedEof => {
-            corrupt(&name, error)
-        }
-        _ => unreadable(dir, &name, error),
-    };
-    let file = vfs.open(&dir.join(&name)).map_err(failed)?;
+) -> Result<(Mark, Operations), Error> {
+    let bad = |what: &str| corrupt(name, what);
+    let failed = |error| damaged_or_unreadable(dir, name, error);
+    let file = vfs.open(&dir.join(name)).map_err(failed)?;
     let length = file.length().map_err(failed)?;
     if length != slot.checkpoint_length || length < HEADER_BYTES as u64 + TRAILER_BYTES {
         return Err(bad("has the wrong length"));
@@ -255,33 +257,195 @@ pub(crate) fn load(
         log_end: number(48),
         digest: field(&header, 64),
     };
-    let Some(max_bytes) = max_bytes else {
-        return Ok((mark, None));
+    let left = number(56);
+    let at = HEADER_BYTES as u64;
+    let operations = Operations {
+        file,
+        at,
+        end,
+        left,
     };
+    Ok((mark, operations))
+}
 
-    let mut left = number(56);
-    let mut at = HEADER_BYTES as u64;
-    let stored = std::iter::from_fn(|| {
-        if left == 0 {
-            return None;
+fn damaged_or_unreadable(dir: &Path, name: &str, error: io::Error) -> Error {
+    match error.kind() {
+        ErrorKind::NotFound | ErrorKind::InvalidData | ErrorKind::UnexpectedEof => {
+            corrupt(name, error)
         }
-        left -= 1;
-        Some(read_op(&*file, &mut at, end).map_err(|error| match error {
-            ReadError::Io(error) => failed(error),
-            ReadError::Op(error) => error,
-        }))
-    });
-    let state = from_checkpoint(stored, mark.revision, max_bytes).map_err(|error| {
-        match error.code {
-            ErrorCode::IoError => error,
-            // A limit that a file passes is damage.
-            _ => bad(&error.message),
-        }
-    })?;
-    if left != 0 || at != end {
-        return Err(bad("holds bytes that are no operation"));
+        _ => unreadable(dir, name, error),
     }
-    Ok((mark, Some(state)))
+}
+
+impl Operations {
+    /// Gives `each` operation in order; what it refuses, and bytes that are none, are
+    /// damage of the file `name`.
+    fn each<W: Display>(
+        mut self,
+        dir: &Path,
+        name: &str,
+        mut each: impl FnMut(Op) -> Result<(), W>,
+    ) -> Result<(), Error> {
+        while self.left > 0 {
+            self.left -= 1;
+            let op = read_op(&*self.file, &mut self.at, self.end).map_err(|error| match error {
+                ReadError::Io(error) => damaged_or_unreadable(dir, name, error),
+                ReadError::Op(error) => corrupt(name, error.message),
+            })?;
+            each(op).map_err(|why| corrupt(name, why))?;
+        }
+        if self.at != self.end {
+            return Err(corrupt(name, "holds bytes that are no operation"));
+        }
+        Ok(())
+    }
+}
+
+/// Verifies the file `name`, which holds what `slot` names, and with `state`
+/// loads its counters and identities.
+pub(crate) fn load(
+    vfs: &dyn Vfs,
+    dir: &Path,
+    name: &str,
+    slot: &Boot,
+    state: bool,
+) -> Result<Loaded, Error> {
+    let (mark, operations) = verified(vfs, dir, name, slot)?;
+    if !state {
+        return Ok((mark, None));
+    }
+    let mut root = Root::default();
+    let mut identities = Identities::new();
+    let mut counted = false;
+    // A table is refused here as position 1 refuses it, ill-typed CHECKs included.
+    let mut tables = Catalog::default();
+    operations.each(dir, name, |op| -> Result<(), Cow<'static, str>> {
+        match op {
+            Op::Counters {
+                next_object_id,
+                catalog_version,
+            } if !counted => {
+                counted = true;
+                // Far past any store lifetime; the next DDL must not overflow.
+                if catalog_version > u64::MAX / 2 {
+                    return Err("the catalog version is out of range".into());
+                }
+                root.set_counters(next_object_id, catalog_version);
+            }
+            Op::Counters { .. } => return Err("a checkpoint holds two counters".into()),
+            _ if !counted => return Err("a checkpoint does not start with its counters".into()),
+            Op::Identities(pairs) => {
+                for (id, revision) in pairs {
+                    if identities.insert(id, revision).is_some() {
+                        return Err("an identity is stored twice".into());
+                    }
+                }
+                // One for each commit: a bound for a hostile file.
+                if identities.len() as u64 > mark.revision.0 {
+                    return Err("more identities than commits".into());
+                }
+            }
+            Op::Change(change @ Change::CreateTable { .. }) => {
+                return tables.apply(&change).map_err(|e| e.message.into());
+            }
+            // `compare` reads the tables and their rows.
+            _ => {}
+        }
+        Ok(())
+    })?;
+    if !counted {
+        return Err(corrupt(
+            name,
+            "a checkpoint does not start with its counters",
+        ));
+    }
+    Ok((mark, Some((root, identities))))
+}
+
+/// Refuses a checkpoint whose tables, rows or identities are not those of `root`,
+/// the replayed state at its revision.
+pub(crate) fn compare(
+    vfs: &dyn Vfs,
+    dir: &Path,
+    name: &str,
+    slot: &Boot,
+    root: &Root,
+    identities: &Identities,
+) -> Result<(), Error> {
+    const OTHER: &str = "does not hold what the log gives at its revision";
+    let (mark, operations) = verified(vfs, dir, name, slot)?;
+    let catalog = root.catalog();
+    let mut seen = BTreeSet::new();
+    type Live<'a> = Box<dyn Iterator<Item = (u64, Stored<'a>)> + 'a>;
+    let mut table: Option<(&Table, Live<'_>)> = None;
+    let mut newest = 0;
+    let mut pairs_found = 0;
+    operations.each(dir, name, |op| {
+        match op {
+            Op::Counters { next_object_id, .. } => {
+                if next_object_id < catalog.next_object_id() {
+                    return Err("the object counter is behind the tables");
+                }
+            }
+            Op::Change(Change::CreateTable {
+                table: stored,
+                next_row_id,
+            }) => {
+                if table
+                    .as_mut()
+                    .is_some_and(|(_, rows)| rows.next().is_some())
+                {
+                    return Err(OTHER);
+                }
+                let live = catalog.table(stored.id).ok_or(OTHER)?;
+                let mut plain = Table::clone(live);
+                for column in &mut plain.columns {
+                    (column.default, column.missing) = (None, None);
+                }
+                if plain != stored
+                    || next_row_id != root.next_row_id(stored.id)
+                    || !seen.insert(stored.id)
+                {
+                    return Err(OTHER);
+                }
+                table = Some((live, Box::new(rows_of(root, live))));
+            }
+            Op::InsertRows { table: id, rows } => {
+                let (live, stored) = table.as_mut().ok_or(OTHER)?;
+                if live.id != id || !version::matches(live, &rows.fields, &rows.types) {
+                    return Err(OTHER);
+                }
+                for (number, values) in rows.values.chunks_exact(rows.fields.len()).enumerate() {
+                    let (row_id, row) = stored.next().ok_or(OTHER)?;
+                    let mut expected = values.iter();
+                    let mut equal = row_id == rows.first_row_id + number as u64;
+                    self::live(live, row, |value| {
+                        equal &= expected.next() == Some(value);
+                    });
+                    if !equal {
+                        return Err(OTHER);
+                    }
+                }
+            }
+            // Written in ascending revision.
+            Op::Identities(pairs) => {
+                for (id, revision) in pairs {
+                    if revision.0 <= newest || identities.get(&id) != Some(&revision) {
+                        return Err(OTHER);
+                    }
+                    newest = revision.0;
+                    pairs_found += 1;
+                }
+            }
+            _ => return Err("holds an operation that no checkpoint holds"),
+        }
+        Ok(())
+    })?;
+    let left = table.is_some_and(|(_, mut rows)| rows.next().is_some());
+    if left || seen.len() != catalog.tables().count() || pairs_found != mark.revision.0 {
+        return Err(corrupt(name, OTHER));
+    }
+    Ok(())
 }
 
 enum ReadError {
@@ -347,13 +511,28 @@ impl Store {
 
     /// Writes the state at the newest revision so that opening replays less.
     pub fn checkpoint(&self) -> Result<Revision, Error> {
-        let mut writer = self.writer();
+        self.write_checkpoint(self.writer())
+    }
+
+    /// The checkpoint of a clean end. A 1.0 store that this handle never wrote keeps
+    /// every byte.
+    pub fn close_checkpoint(&self) -> Result<Revision, Error> {
+        let writer = self.writer();
+        if !writer.history && writer.wrote.is_empty() && !writer.read_only {
+            return Ok(self.root().revision());
+        }
+        self.write_checkpoint(writer)
+    }
+
+    fn write_checkpoint(&self, mut writer: MutexGuard<'_, Writer>) -> Result<Revision, Error> {
         if writer.read_only {
             let message = "writes stopped after an earlier failed commit or checkpoint";
             return Err(Error::new(ErrorCode::ReadOnly, message));
         }
         let root = self.root();
-        if root.revision() <= writer.checkpoint_revision {
+        let newer = root.revision() > writer.checkpoint_revision;
+        // An explicit checkpoint also turns a 1.0 store into 1.1.
+        if !newer && writer.history {
             return Ok(root.revision());
         }
         let mut identities: Vec<(TransactionId, Revision)> =
@@ -365,6 +544,7 @@ impl Store {
             checkpoint_revision: Revision(0),
             checkpoint_length: 0,
             checkpoint_digest: [0; 32],
+            history: true,
         };
         let end = Mark {
             revision: root.revision(),
@@ -404,6 +584,10 @@ impl Store {
         if let Err(error) = asked {
             return Err(failed(format!("{error}{}", space_advice(&error))));
         }
+        self.activate(&mut writer)?;
+        if !newer {
+            return Ok(root.revision());
+        }
         // A leftover is removed, not truncated: a link there must not redirect.
         let written = remove_if_there(vfs, &temporary)
             .and_then(|()| vfs.create_private(&temporary))
@@ -431,7 +615,7 @@ impl Store {
                 Error::new(ErrorCode::IoError, message)
             })
             .and_then(|()| sync_dir(vfs, &self.dir))
-            .and_then(|()| load(vfs, &self.dir, &self::name(slot.generation), &slot, None))
+            .and_then(|()| load(vfs, &self.dir, &self::name(slot.generation), &slot, false))
             .and_then(|_| {
                 let current = BOOT[(slot.generation % 2) as usize];
                 replace(vfs, &self.dir, TMP_BOOT, current, &slot.encode())
@@ -450,6 +634,7 @@ impl Store {
             failed(format!("{}; {step}", error.message))
         })?;
         writer.generation = slot.generation;
+        writer.boots[(slot.generation % 2) as usize] = slot;
         writer.checkpoint_revision = end.revision;
         writer.checkpoint_end = end.log_end;
         let current = BOOT[(slot.generation % 2) as usize];
@@ -517,6 +702,8 @@ mod tests {
                     _ => DataType::Text,
                 },
                 nullable: true,
+                default: None,
+                missing: None,
             })
             .collect();
         let table = Table {
@@ -556,7 +743,7 @@ mod tests {
         drop(store);
 
         let root = open(&sim).unwrap().root();
-        let found: Vec<Vec<Value>> = root.rows(T).map(|row| row.values.to_vec()).collect();
+        let found: Vec<Vec<Value>> = root.live(T).map(|row| row.values.to_vec()).collect();
         let expected: Vec<Vec<Value>> = (0..12)
             .map(narrow)
             .chain((12..end).map(bulk))
@@ -570,7 +757,7 @@ mod tests {
         let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
         assert_eq!(
             digest,
-            "e11cc3d32ac422668021c2151e109a6483dc9f79208c95520846bad91f893190"
+            "b72b6e4b0be2ce524a707b0cb85e901db6604f11064fab78245c688180eb8a94"
         );
     }
 
@@ -593,8 +780,8 @@ mod tests {
         drop(store);
 
         let root = open(&sim).unwrap().root();
-        assert_eq!(root.rows(T).count(), 2 * half as usize);
-        for (n, found) in (0..).zip(root.rows(T)) {
+        assert_eq!(root.live(T).count(), 2 * half as usize);
+        for (n, found) in (0..).zip(root.live(T)) {
             assert!(found.values.to_vec() == row(n), "row {n}");
         }
     }
@@ -666,5 +853,168 @@ mod tests {
             let store = open(&forged(u64::MAX / 2)).unwrap();
             change(&store, 3, Change::RenameTable(T, "v".into()));
         }
+    }
+
+    /// Rewrites the newest checkpoint with `edit` applied, sealed again.
+    fn resealed(sim: &Sim, edit: impl FnOnce(&mut Vec<u8>)) {
+        for slot in BOOT.map(path) {
+            let mut boot = Boot::decode(&sim.read(&slot).unwrap()).unwrap();
+            if boot.checkpoint_length == 0 {
+                continue;
+            }
+            let file = path(&name(boot.generation));
+            let mut bytes = sim.read(&file).unwrap();
+            bytes.truncate(bytes.len() - TRAILER_BYTES as usize);
+            edit(&mut bytes);
+            boot.checkpoint_digest = sha256(&bytes);
+            bytes.extend(boot.checkpoint_digest);
+            boot.checkpoint_length = bytes.len() as u64;
+            sim.put(&file, &bytes);
+            sim.put(&slot, &boot.encode());
+            return;
+        }
+        panic!("no slot names a checkpoint");
+    }
+
+    #[test]
+    fn a_checkpoint_that_differs_from_the_log_is_corrupt() {
+        const OTHER: &str = "does not hold what the log gives at its revision";
+        let (sim, store) = created(&["a", "b"]);
+        let row = vec![Value::BigInt(5), Value::Text("needle".into())];
+        insert(&store, 2, [row].into_iter());
+        store.checkpoint().unwrap();
+        drop(store);
+
+        let find = |bytes: &[u8], what: &[u8]| {
+            let mut found = bytes.windows(what.len());
+            found.position(|at| at == what).expect("in the checkpoint")
+        };
+        let change = |from: &'static [u8], to: &'static [u8]| {
+            move |bytes: &mut Vec<u8>| {
+                let at = find(bytes, from);
+                bytes[at..at + to.len()].copy_from_slice(to);
+            }
+        };
+        // The counters come first: tag, length, next object ID and the version.
+        const COUNTERS: std::ops::Range<usize> = HEADER_BYTES..HEADER_BYTES + 17;
+        // The next row ID of the table: after its tag, length, ID, name and next field.
+        const NEXT_ROW: usize = HEADER_BYTES + 17 + 5 + 4 + 3 + 4;
+        let recount = |bytes: &mut Vec<u8>, by: i64| {
+            let count = u64::from_le_bytes(bytes[56..64].try_into().unwrap());
+            bytes[56..64].copy_from_slice(&count.wrapping_add_signed(by).to_le_bytes());
+        };
+        let append = |bytes: &mut Vec<u8>, op: Op| {
+            ops::encode_op(&op, bytes);
+            recount(bytes, 1);
+        };
+        // Where the operation `skip` of those with this tag stands.
+        let operation = |bytes: &[u8], tag: u8, skip: usize| {
+            let at = std::iter::successors(Some(HEADER_BYTES), |&at| {
+                let length = u32::from_le_bytes(bytes[at + 1..at + 5].try_into().unwrap());
+                Some(at + 5 + length as usize)
+            });
+            let at = at.filter(|&at| bytes[at] == tag).nth(skip).unwrap();
+            let length = u32::from_le_bytes(bytes[at + 1..at + 5].try_into().unwrap());
+            at..at + 5 + length as usize
+        };
+        let without = |tag, skip| {
+            move |bytes: &mut Vec<u8>| {
+                bytes.drain(operation(bytes, tag, skip));
+                recount(bytes, -1);
+            }
+        };
+        let next_row = |value: u64| {
+            move |bytes: &mut Vec<u8>| {
+                bytes[NEXT_ROW..NEXT_ROW + 8].copy_from_slice(&value.to_le_bytes());
+            }
+        };
+        let identities =
+            |id: u8, revision| Op::Identities(vec![(TransactionId([id; 16]), Revision(revision))]);
+        type Edit<'a> = Box<dyn Fn(&mut Vec<u8>) + 'a>;
+        let cases: [(Edit<'_>, &str); 12] = [
+            // A row of the last table that the log has, and a row under another ID:
+            // `InsertRows` holds the first one after the table and the codec.
+            (Box::new(without(6, 0)), OTHER),
+            (
+                Box::new(|bytes: &mut Vec<u8>| {
+                    let at = operation(bytes, 6, 0).start + 10;
+                    bytes[at..at + 8].copy_from_slice(&2u64.to_le_bytes());
+                }),
+                OTHER,
+            ),
+            (
+                Box::new(|bytes: &mut Vec<u8>| {
+                    let counters: Vec<u8> = bytes.drain(COUNTERS).collect();
+                    bytes.extend(counters);
+                }),
+                "a checkpoint does not start with its counters",
+            ),
+            (Box::new(change(b"needle", b"noodle")), OTHER),
+            // The replay asks for each identity before the comparison does.
+            (
+                Box::new(change(&[2; 16], &[9; 16])),
+                "the checkpoint lacks an identity",
+            ),
+            (Box::new(next_row(0)), OTHER),
+            (Box::new(next_row(u64::MAX / 2 + 1)), OTHER),
+            (Box::new(next_row(u64::MAX)), OTHER),
+            (
+                Box::new(|bytes: &mut Vec<u8>| {
+                    bytes[HEADER_BYTES + 5..HEADER_BYTES + 9].copy_from_slice(&1u32.to_le_bytes());
+                }),
+                "the object counter is behind the tables",
+            ),
+            (
+                Box::new(|bytes: &mut Vec<u8>| {
+                    let again = bytes[COUNTERS].to_vec();
+                    bytes.splice(COUNTERS.end..COUNTERS.end, again);
+                    recount(bytes, 1);
+                }),
+                "a checkpoint holds two counters",
+            ),
+            (
+                Box::new(|bytes: &mut Vec<u8>| append(bytes, identities(1, 1))),
+                "an identity is stored twice",
+            ),
+            (
+                Box::new(|bytes: &mut Vec<u8>| append(bytes, identities(9, 1))),
+                "more identities than commits",
+            ),
+        ];
+        for (edit, why) in &cases {
+            let disk = sim.crash(None);
+            resealed(&disk, edit);
+            let error = open(&disk).err().unwrap_or_else(|| panic!("opened: {why}"));
+            assert_eq!(error.code, ErrorCode::Corrupt, "{why}: {error}");
+            assert!(error.message.contains(why), "{why}: {error}");
+        }
+        let disk = sim.crash(None);
+        resealed(&disk, |_| {});
+        open(&disk).unwrap();
+
+        // A table of no rows that the log has and the checkpoint lacks.
+        let (sim, store) = created(&["a"]);
+        let table = Table {
+            id: TableId(2),
+            name: "u".into(),
+            next_field_id: 2,
+            columns: vec![ColumnDef {
+                id: FieldId(1),
+                name: "a".into(),
+                data_type: DataType::BigInt,
+                nullable: true,
+                default: None,
+                missing: None,
+            }],
+            keys: Vec::new(),
+            checks: Vec::new(),
+        };
+        let next_row_id = 1;
+        self::change(&store, 2, Change::CreateTable { table, next_row_id });
+        store.checkpoint().unwrap();
+        drop(store);
+        resealed(&sim, without(1, 1));
+        let error = open(&sim).err().expect("opened without a table");
+        assert!(error.message.contains(OTHER), "{error}");
     }
 }

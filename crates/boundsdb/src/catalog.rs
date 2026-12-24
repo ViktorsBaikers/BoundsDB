@@ -1,3 +1,4 @@
+use boundsdb_catalog::Catalog;
 use boundsdb_store::Root;
 use boundsdb_types::{
     Column, ConstraintId, DataType, Error, ErrorCode, FieldId, Revision, TableId, Value,
@@ -15,6 +16,34 @@ pub struct CatalogView {
     pub catalog_version: u64,
     /// In order of their IDs.
     pub tables: Vec<TableView>,
+    /// In order of their IDs.
+    pub views: Vec<ViewDefinition>,
+}
+
+/// One view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ViewDefinition {
+    /// The current name.
+    pub name: String,
+    /// The table that it reads.
+    pub table: String,
+    /// The columns of that table that it reads.
+    pub columns: Vec<String>,
+    /// Its `SELECT` as written.
+    pub sql: String,
+}
+
+/// One index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct IndexView {
+    /// Unique among the indexes of the database.
+    pub name: String,
+    /// Whether it refuses two rows with the same values.
+    pub unique: bool,
+    /// Column names in declared order.
+    pub columns: Vec<String>,
 }
 
 /// One table.
@@ -33,6 +62,8 @@ pub struct TableView {
     pub keys: Vec<KeyView>,
     /// The CHECK constraints.
     pub checks: Vec<CheckView>,
+    /// In order of their IDs.
+    pub indexes: Vec<IndexView>,
 }
 
 /// One column.
@@ -47,6 +78,8 @@ pub struct ColumnView {
     pub data_type: DataType,
     /// Whether `NULL` is allowed.
     pub nullable: bool,
+    /// The value of the column in a row that names none.
+    pub default: Option<Value>,
 }
 
 /// One primary or unique key.
@@ -83,6 +116,13 @@ fn view(root: &Root) -> CatalogView {
             name: column.name.clone(),
             data_type: column.data_type,
             nullable: column.nullable,
+            default: column.default.clone(),
+        });
+        let indexes = catalog.indexes().filter(|index| index.table == table.id);
+        let indexes = indexes.map(|index| IndexView {
+            name: index.name.clone(),
+            unique: index.unique,
+            columns: index.fields.iter().map(|&field| name(field)).collect(),
         });
         let keys = table.keys.iter().map(|key| KeyView {
             id: key.id,
@@ -101,12 +141,24 @@ fn view(root: &Root) -> CatalogView {
             columns: columns.collect(),
             keys: keys.collect(),
             checks: checks.collect(),
+            indexes: indexes.collect(),
         }
+    });
+    let views = catalog.views().filter_map(|view| {
+        let table = catalog.table(view.table)?;
+        let columns = view.fields.iter().filter_map(|&f| table.column_by_id(f));
+        Some(ViewDefinition {
+            name: view.name.clone(),
+            table: table.name.clone(),
+            columns: columns.map(|column| column.name.clone()).collect(),
+            sql: view.text.clone(),
+        })
     });
     CatalogView {
         revision: root.revision(),
         catalog_version: catalog.version(),
         tables: tables.collect(),
+        views: views.collect(),
     }
 }
 
@@ -125,18 +177,18 @@ fn column(name: &str, data_type: DataType) -> Column {
 }
 
 /// The rows of `SHOW TABLES`.
-pub(crate) fn show_tables(root: &Root) -> Result<(Vec<Column>, Vec<Vec<Value>>), Error> {
-    let tables = root.catalog().tables();
+pub(crate) fn show_tables(catalog: &Catalog) -> Result<(Vec<Column>, Vec<Vec<Value>>), Error> {
+    let tables = catalog.tables();
     let rows = tables.map(|table| vec![Value::Text(table.name.clone())]);
     Ok((vec![column("name", DataType::Text)], rows.collect()))
 }
 
 /// The rows of `DESCRIBE`.
 pub(crate) fn describe(
-    root: &Root,
+    catalog: &Catalog,
     table: TableId,
 ) -> Result<(Vec<Column>, Vec<Vec<Value>>), Error> {
-    let found = root.catalog().table(table);
+    let found = catalog.table(table);
     let found = found.ok_or_else(|| Error::new(ErrorCode::UnknownTable, "the table is gone"))?;
     let columns = vec![
         column("name", DataType::Text),

@@ -3,21 +3,27 @@
 pub mod boot;
 mod checkpoint;
 mod commit;
+mod fence;
+mod grant;
 mod init;
 mod judge;
 pub mod notice;
 mod open;
+mod pin;
 mod replay;
+mod retention;
 pub mod root;
 mod settled;
 #[cfg(any(test, feature = "fault-injection"))]
 pub mod sim;
 #[cfg(target_os = "linux")]
 mod syncfs;
+mod verify;
+mod version;
 pub mod vfs;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use boundsdb_types::{DatabaseId, Error, ErrorCode, Revision, TransactionId, limits};
 #[doc(hidden)]
@@ -25,7 +31,10 @@ pub use commit::duplicate_transaction;
 #[doc(hidden)]
 pub use init::doctor_step;
 pub use notice::{Notice, NoticeKind};
-pub use root::{Root, Staged};
+pub use pin::{Hold, Pin, PinKind, Pins};
+pub use retention::{Blocked, BlockedKind, Compaction, Preview};
+pub use root::{Committed, Root, Staged};
+pub use version::{Change, Changes, RowGroup, Rows, Scan, Version, project};
 pub use vfs::{Identity, OwnerMode, StdVfs, Vfs, VfsFile};
 
 /// Store limits that tests may lower. A higher value is cut to the limit.
@@ -33,7 +42,7 @@ pub use vfs::{Identity, OwnerMode, StdVfs, Vfs, VfsFile};
 pub struct StoreLimits {
     /// Bytes of log after a checkpoint, at most `limits::MAX_LOG_SINCE_CHECKPOINT`.
     pub max_log_since_checkpoint: u64,
-    /// Bytes of memory charged, at most `limits::MAX_STORE_BYTES`.
+    /// Bytes of memory charged, at most `limits::MAX_HELD_BYTES`.
     pub max_store_bytes: u64,
     /// Commits, at most `limits::MAX_COMMITS`.
     pub max_commits: u64,
@@ -43,7 +52,7 @@ impl Default for StoreLimits {
     fn default() -> StoreLimits {
         StoreLimits {
             max_log_since_checkpoint: limits::MAX_LOG_SINCE_CHECKPOINT,
-            max_store_bytes: limits::MAX_STORE_BYTES,
+            max_store_bytes: limits::MAX_HELD_BYTES,
             max_commits: limits::MAX_COMMITS,
         }
     }
@@ -58,6 +67,101 @@ impl StoreLimits {
                 .min(max.max_log_since_checkpoint),
             max_store_bytes: self.max_store_bytes.min(max.max_store_bytes),
             max_commits: self.max_commits.min(max.max_commits),
+        }
+    }
+}
+
+/// Limits of the history features, which tests may lower. A higher value is cut to the
+/// limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryLimits {
+    /// Rows of one group of a data file.
+    pub group_rows: usize,
+    /// Groups of one data file.
+    pub segment_groups: usize,
+    /// Encoded live rows in files, at most `limits::MAX_STORE_BYTES`.
+    pub max_data_bytes: u64,
+    /// At most `limits::CHECKPOINT_AFTER_BYTES`.
+    pub checkpoint_after_bytes: u64,
+    /// At most `limits::CHECKPOINT_AFTER_CHARGE`.
+    pub checkpoint_after_charge: u64,
+    /// At most `limits::MAX_WORK_BYTES`.
+    pub max_work_bytes: u64,
+    /// At most `limits::MAX_CATALOG_BYTES`.
+    pub max_catalog_bytes: u64,
+    /// At most `limits::MAX_FILES`.
+    pub max_files: u64,
+    /// At most `limits::MAX_CATALOG_CHANGES`.
+    pub max_catalog_changes: u64,
+    /// Per table, at most `limits::MAX_INDEXES`.
+    pub max_indexes: usize,
+    /// At most `limits::MAX_VIEWS`.
+    pub max_views: usize,
+    /// At most `limits::MAX_PINS`.
+    pub max_pins: usize,
+    /// Per grant, at most `limits::MAX_DEPENDENCIES`.
+    pub max_dependencies: usize,
+    /// At most `limits::MAX_GRANT_BYTES`.
+    pub max_grant_bytes: u64,
+    /// At most `limits::MAX_GRANTS`.
+    pub max_grants: usize,
+    /// At most `limits::MAX_SOURCES`.
+    pub max_sources: usize,
+    /// At most `limits::MAX_OPEN_FILES`.
+    pub max_open_files: usize,
+    /// At most `limits::FILES_NOTICE`.
+    pub files_notice: u64,
+}
+
+impl Default for HistoryLimits {
+    fn default() -> HistoryLimits {
+        HistoryLimits {
+            group_rows: 65_536,
+            segment_groups: 64,
+            max_data_bytes: limits::MAX_STORE_BYTES,
+            checkpoint_after_bytes: limits::CHECKPOINT_AFTER_BYTES,
+            checkpoint_after_charge: limits::CHECKPOINT_AFTER_CHARGE,
+            max_work_bytes: limits::MAX_WORK_BYTES,
+            max_catalog_bytes: limits::MAX_CATALOG_BYTES,
+            max_files: limits::MAX_FILES,
+            max_catalog_changes: limits::MAX_CATALOG_CHANGES,
+            max_indexes: limits::MAX_INDEXES,
+            max_views: limits::MAX_VIEWS,
+            max_pins: limits::MAX_PINS,
+            max_dependencies: limits::MAX_DEPENDENCIES,
+            max_grant_bytes: limits::MAX_GRANT_BYTES,
+            max_grants: limits::MAX_GRANTS,
+            max_sources: limits::MAX_SOURCES,
+            max_open_files: limits::MAX_OPEN_FILES,
+            files_notice: limits::FILES_NOTICE,
+        }
+    }
+}
+
+impl HistoryLimits {
+    fn capped(self) -> HistoryLimits {
+        let max = HistoryLimits::default();
+        HistoryLimits {
+            group_rows: self.group_rows.clamp(1, max.group_rows),
+            segment_groups: self.segment_groups.clamp(1, max.segment_groups),
+            max_data_bytes: self.max_data_bytes.min(max.max_data_bytes),
+            checkpoint_after_bytes: self.checkpoint_after_bytes.min(max.checkpoint_after_bytes),
+            checkpoint_after_charge: self
+                .checkpoint_after_charge
+                .min(max.checkpoint_after_charge),
+            max_work_bytes: self.max_work_bytes.min(max.max_work_bytes),
+            max_catalog_bytes: self.max_catalog_bytes.min(max.max_catalog_bytes),
+            max_files: self.max_files.min(max.max_files),
+            max_catalog_changes: self.max_catalog_changes.min(max.max_catalog_changes),
+            max_indexes: self.max_indexes.min(max.max_indexes),
+            max_views: self.max_views.min(max.max_views),
+            max_pins: self.max_pins.min(max.max_pins),
+            max_dependencies: self.max_dependencies.min(max.max_dependencies),
+            max_grant_bytes: self.max_grant_bytes.min(max.max_grant_bytes),
+            max_grants: self.max_grants.min(max.max_grants),
+            max_sources: self.max_sources.min(max.max_sources),
+            max_open_files: self.max_open_files.clamp(1, max.max_open_files),
+            files_notice: self.files_notice.min(max.files_notice),
         }
     }
 }
@@ -82,6 +186,26 @@ pub struct Health {
     pub notices: Vec<Notice>,
 }
 
+/// The files of an open database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Storage {
+    /// The newest committed revision.
+    pub revision: Revision,
+    /// The revision of the newest checkpoint.
+    pub checkpoint_revision: Revision,
+    /// How many checkpoints the current one followed.
+    pub generation: u64,
+    /// Data files; there are none before the first one is written.
+    pub files: u64,
+    /// Their bytes.
+    pub bytes: u64,
+    /// Log segments.
+    pub log_segments: u64,
+    /// Bytes of the commit log up to the end of the newest commit.
+    pub log_bytes: u64,
+}
+
 /// One open database directory. It holds the lock until it is dropped.
 pub struct Store {
     /// The [`vfs::Guard`], which holds `LOCK`: dropping it releases the database.
@@ -90,11 +214,14 @@ pub struct Store {
     limits: StoreLimits,
     database_id: DatabaseId,
     notices: Vec<Notice>,
+    /// The same and `FORMAT_UPGRADED`, once this handle has turned the store into 1.1.
+    upgrade_notices: OnceLock<Vec<Notice>>,
     /// Every stored notice; this handle adds none after it opened.
     stored: Vec<Notice>,
     // Lock order: the writer mutex, then this lock. Readers only clone the root.
     current: RwLock<Arc<Root>>,
     writer: Mutex<commit::Writer>,
+    pins: Pins,
 }
 
 /// What an open store uses in place of the file system.
@@ -135,15 +262,22 @@ impl Store {
     ) -> Store {
         let limits = limits.capped();
         opened.root.max_bytes = Some(limits.max_store_bytes);
+        opened.root.log = Some(Arc::new(replay::LogSource {
+            vfs: vfs.clone(),
+            dir: dir.clone(),
+            database_id: opened.database_id,
+        }));
         Store {
             vfs,
             dir,
             limits,
             database_id: opened.database_id,
             notices: opened.found,
+            upgrade_notices: OnceLock::new(),
             stored: opened.stored,
             current: RwLock::new(Arc::new(opened.root)),
             writer: Mutex::new(opened.writer),
+            pins: Pins::default(),
         }
     }
 
@@ -161,7 +295,8 @@ impl Store {
     }
 
     pub fn open(vfs: Arc<dyn Vfs>, path: &Path, limits: StoreLimits) -> Result<Store, Error> {
-        let (held, opened) = open::open(&*vfs, path, limits.capped().max_store_bytes)?;
+        // No build writes more than twice the limit, and a lowered one is not compared.
+        let (held, opened) = open::open(&*vfs, path, replay::loaded_bound())?;
         let dir = held.dir.clone();
         let vfs = guarded(vfs, held);
         Ok(Store::new(vfs, limits, (dir, opened)))
@@ -197,25 +332,78 @@ impl Store {
         self.database_id
     }
 
-    /// The notices of this open.
+    /// The notices of this open, then `FORMAT_UPGRADED` once this handle has turned a
+    /// store above revision 0 into format 1.1.
     pub fn notices(&self) -> &[Notice] {
-        &self.notices
+        self.upgrade_notices.get().unwrap_or(&self.notices)
+    }
+
+    pub(crate) fn upgraded(&self) {
+        let revision = self.root().revision();
+        // A store at revision 0 came from `init` and holds nothing.
+        if revision.0 > 0 {
+            self.upgrade_notices.get_or_init(|| {
+                let notice = Notice {
+                    kind: NoticeKind::FormatUpgraded,
+                    slot: 0,
+                    revision,
+                    offset: 0,
+                    length: 0,
+                };
+                let found = self.notices.iter().copied();
+                found.chain([notice]).collect()
+            });
+        }
+    }
+
+    /// Lowers the limits of the history features, for tests.
+    #[doc(hidden)]
+    pub fn with_history_limits(self, limits: HistoryLimits) -> Store {
+        let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
+        Arc::make_mut(&mut current).limits = Arc::new(limits.capped());
+        drop(current);
+        self
+    }
+
+    /// Makes room for the rows of a new transaction. There is nothing to do until a
+    /// checkpoint takes rows out of memory.
+    pub fn make_room(&self) -> Result<(), Error> {
+        Ok(())
     }
 
     pub fn status(&self) -> Health {
         // The root is taken under the guard, so no commit comes between the two.
-        let (log_bytes, checkpoint_revision, root) = {
+        let (log_bytes, checkpoint_revision, history, root) = {
             let writer = self.writer();
-            (writer.log_end, writer.checkpoint_revision, self.root())
+            let (end, checkpoint) = (writer.log_end, writer.checkpoint_revision);
+            (end, checkpoint, writer.history, self.root())
         };
         Health {
             database: self.database_id,
-            format: "1.0",
+            format: if history { "1.1" } else { "1.0" },
             revision: root.revision(),
             checkpoint_revision,
             log_bytes,
             tables: root.catalog().tables().count() as u64,
             notices: self.stored.clone(),
+        }
+    }
+
+    /// The pins of this handle.
+    pub fn pins(&self) -> &Pins {
+        &self.pins
+    }
+
+    pub fn storage(&self) -> Storage {
+        let writer = self.writer();
+        Storage {
+            revision: self.root().revision(),
+            checkpoint_revision: writer.checkpoint_revision,
+            generation: writer.generation,
+            files: 0,
+            bytes: 0,
+            log_segments: 1,
+            log_bytes: writer.log_end,
         }
     }
 

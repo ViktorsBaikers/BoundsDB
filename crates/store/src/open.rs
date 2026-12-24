@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use boundsdb_types::{DatabaseId, Digest, Error, ErrorCode, Revision, limits};
 use boundsdb_wal::{
-    FRAME_HEADER_BYTES, FRONTIER_BYTES, FrameHeader, Frontier, LOG_HEADER_BYTES, LogHeader,
-    MIN_FRAME_BYTES, classify, frame::open_frame,
+    FRAME_HEADER_BYTES, FRAME_MAGIC, FRONTIER_BYTES, FrameHeader, Frontier, LOG_HEADER_BYTES,
+    LogHeader, MIN_FRAME_BYTES, classify, frame::open_frame,
 };
 
 use crate::boot::{self, BOOT_BYTES, Boot};
@@ -32,7 +32,20 @@ pub(crate) const TMP_BOOT: &str = "tmp-boot";
 pub(crate) const TMP_NOTICES: &str = "tmp-notices";
 pub(crate) const TMP_FRONTIER: &str = "tmp-frontier";
 pub(crate) const TMP_LOG: &str = "tmp-log";
-const TEMPORARY: [&str; 5] = [TMP_BOOT, TMP_NOTICES, TMP_CHECKPOINT, TMP_FRONTIER, TMP_LOG];
+pub(crate) const TMP_DATA: &str = "tmp-data";
+pub(crate) const TMP_BACKUP: &str = "tmp-backup";
+pub(crate) const SETTLED_FILES: &str = "settled-files";
+pub(crate) const LOG_PREFIX: &str = "log-";
+pub(crate) const DATA_PREFIX: &str = "data-";
+const TEMPORARY: [&str; 7] = [
+    TMP_BOOT,
+    TMP_NOTICES,
+    TMP_CHECKPOINT,
+    TMP_FRONTIER,
+    TMP_LOG,
+    TMP_DATA,
+    TMP_BACKUP,
+];
 pub(crate) const HEADER_END: u64 = LOG_HEADER_BYTES as u64;
 
 pub(crate) type Lock = Arc<dyn VfsFile>;
@@ -303,12 +316,26 @@ fn is_store_file(name: &str) -> bool {
 }
 
 fn checkpoint_generation(name: &str) -> Option<u64> {
-    let digits = name.strip_prefix(checkpoint::PREFIX)?;
+    hex16(name.strip_prefix(checkpoint::PREFIX)?)
+}
+
+fn hex16(digits: &str) -> Option<u64> {
     let hex = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
     if digits.len() != 16 || !digits.bytes().all(hex) {
         return None;
     }
     u64::from_str_radix(digits, 16).ok()
+}
+
+/// Whether `name` is that of a data file.
+pub(crate) fn is_data_name(name: &str) -> bool {
+    name.strip_prefix(DATA_PREFIX).and_then(hex16).is_some()
+}
+
+/// Whether `name` is that of a log segment.
+pub(crate) fn is_segment_name(name: &str) -> bool {
+    let digits = name.strip_prefix(LOG_PREFIX);
+    digits.is_some_and(|digits| digits.len() == 8 && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// What open steps 7 to 10 write.
@@ -327,6 +354,8 @@ pub(crate) struct Repair {
     records: [Option<Frontier>; 2],
     /// Both boot slots, the newest first.
     boots: [Boot; 2],
+    /// Whether the newest slot still has the 1.0 form in a 1.1 store.
+    upgrade: bool,
 }
 
 pub(crate) fn remove_if_there(vfs: &dyn Vfs, path: &Path) -> io::Result<()> {
@@ -523,8 +552,11 @@ fn recover(
         frame,
         record,
         records,
-        boots,
+        mut boots,
+        upgrade,
     } = repair;
+    // One durable 1.1 slot exists before this handle writes anything else.
+    boots[0].history |= upgrade;
     let matches = |name: &str| now.get(name).is_some_and(|is| old.get(name) == Some(is));
     let slot = (record.sequence % 2) as usize;
     let newest = (boots[0].generation % 2) as usize;
@@ -543,11 +575,12 @@ fn recover(
         .collect();
     let unused = |name: &str| {
         TEMPORARY.contains(&name)
+            || is_data_name(name)
             || (is_checkpoint_name(name) && !named.iter().any(|(kept, _)| kept == name))
     };
     let listed = || listed.iter().filter_map(|name| name.to_str());
     // A leftover is removed, so it keeps a store from being settled.
-    let settled = !noticed && !tail && frame.is_none() && !listed().any(unused);
+    let settled = !noticed && !tail && !upgrade && frame.is_none() && !listed().any(unused);
     if settled && names.iter().all(|name| matches(name)) {
         return Ok(false);
     }
@@ -657,7 +690,7 @@ fn recover(
         let path = dir.join(name);
         let write = |file: &dyn VfsFile| copy(vfs, &path, file, slot.checkpoint_length, &[]);
         let check = |_: &dyn VfsFile| {
-            let copied = checkpoint::load(vfs, dir, TMP_CHECKPOINT, slot, None);
+            let copied = checkpoint::load(vfs, dir, TMP_CHECKPOINT, slot, false);
             copied.map(drop).map_err(|error| match error.code {
                 ErrorCode::Corrupt => changed(dir, name),
                 _ => error,
@@ -751,9 +784,13 @@ pub(crate) fn verify(vfs: &dyn Vfs, dir: &Path, max_bytes: u64) -> Result<(Opene
         return Err(corrupt("boot", "a generation is out of range"));
     }
 
+    // One slot of each version is a stopped activation; the higher one holds.
+    let history = boots.iter().any(|slot| slot.history);
     let record = |index: usize| {
         let (bytes, length) = load(vfs, dir, FRONTIER[index], FRONTIER_BYTES)?;
-        Ok::<_, Error>(frontier_record(&bytes, length, index, database_id))
+        let record = frontier_record(&bytes, length, index, database_id);
+        // Only a 1.1 store names a segment.
+        Ok::<_, Error>(record.filter(|record| record.log_segment <= u64::from(history)))
     };
     let records = [record(0)?, record(1)?];
     let newest =
@@ -798,10 +835,13 @@ pub(crate) fn verify(vfs: &dyn Vfs, dir: &Path, max_bytes: u64) -> Result<(Opene
     };
     let mut wanted: Vec<Mark> = records.iter().flatten().map(mark).collect();
     let mut loaded = None;
-    for slot in boots.iter().filter(|slot| names_checkpoint(slot)) {
-        let max = loaded.is_none().then_some(max_bytes);
-        let name = checkpoint::name(slot.generation);
-        let (at, state) = checkpoint::load(vfs, dir, &name, slot, max)?;
+    let named: Vec<(String, &Boot)> = boots
+        .iter()
+        .filter(|slot| names_checkpoint(slot))
+        .map(|slot| (checkpoint::name(slot.generation), slot))
+        .collect();
+    for (name, slot) in &named {
+        let (at, state) = checkpoint::load(vfs, dir, name, slot, loaded.is_none())?;
         match state {
             Some((root, identities)) => loaded = Some((at, root, identities)),
             None => wanted.push(at),
@@ -810,6 +850,17 @@ pub(crate) fn verify(vfs: &dyn Vfs, dir: &Path, max_bytes: u64) -> Result<(Opene
     let checkpoint_end = loaded.as_ref().map_or(HEADER_END, |(at, ..)| at.log_end);
 
     let mut replay = Replay::new(digest, loaded, wanted, max_bytes);
+    replay.history = history;
+    // Each checkpoint is compared once the log has given its revision.
+    let compare = |replay: &Replay| {
+        for (name, slot) in &named {
+            if slot.checkpoint_revision == replay.at.revision {
+                let (root, identities) = (&replay.root, &replay.identities);
+                checkpoint::compare(vfs, dir, name, slot, root, identities)?;
+            }
+        }
+        Ok::<_, Error>(())
+    };
     while replay.at.log_end < newest.log_end {
         let offset = replay.at.log_end;
         let fail = |what: &str| corrupt_at(LOG, offset, what);
@@ -822,15 +873,25 @@ pub(crate) fn verify(vfs: &dyn Vfs, dir: &Path, max_bytes: u64) -> Result<(Opene
             return Err(fail("a frame passes the frontier"));
         }
         replay.frame(&read(offset, header.frame_length() as usize)?)?;
+        compare(&replay)?;
     }
     if replay.at != mark(&newest) {
         return Err(corrupt_at(LOG, HEADER_END, "no frame matches the frontier"));
     }
 
     // Two frames of any size fit, and two are enough to refuse.
-    let max_frame = MIN_FRAME_BYTES + limits::MAX_TRANSACTION_BYTES as u64;
+    let max_frame = MIN_FRAME_BYTES + limits::MAX_FRAME_BYTES as u64;
     let rest = (log_bytes - newest.log_end).min(2 * max_frame);
     let mut after = read(newest.log_end, rest as usize)?;
+    // A 1.1 frame is never a torn tail of a 1.0 store.
+    let version_2 = after.get(8..10) == Some(&2u16.to_le_bytes()[..]);
+    if !history && after.starts_with(&FRAME_MAGIC) && version_2 {
+        return Err(corrupt_at(
+            LOG,
+            newest.log_end,
+            "a 1.1 frame in a 1.0 store",
+        ));
+    }
     let next = Revision(newest.revision.0 + 1);
     let found = classify(&after, newest.frame_digest, next);
     if found.frames > 1 {
@@ -850,11 +911,13 @@ pub(crate) fn verify(vfs: &dyn Vfs, dir: &Path, max_bytes: u64) -> Result<(Opene
     if found.frames == 1 {
         after.truncate(found.length);
         replay.frame(&after)?;
+        compare(&replay)?;
         record = Frontier {
             database_id,
             sequence: newest.sequence + 1,
             revision: replay.at.revision,
             log_end: replay.at.log_end,
+            log_segment: u64::from(history),
             frame_digest: replay.at.digest,
         };
         frame = Some((newest.log_end, after));
@@ -891,7 +954,14 @@ pub(crate) fn verify(vfs: &dyn Vfs, dir: &Path, max_bytes: u64) -> Result<(Opene
     stored.drain(..stored.len().saturating_sub(notice::MAX_NOTICES));
     let notices = notice::encode(database_id, &stored);
 
+    let mut slots = boots;
+    slots[0].history = history;
+    if slots[0].generation % 2 != 0 {
+        slots.swap(0, 1);
+    }
     let writer = Writer {
+        history,
+        boots: slots,
         log_end: record.log_end,
         checkpoint_end,
         checkpoint_revision: boots
@@ -916,6 +986,7 @@ pub(crate) fn verify(vfs: &dyn Vfs, dir: &Path, max_bytes: u64) -> Result<(Opene
         record,
         records,
         boots,
+        upgrade: history && !boots[0].history,
     };
     let opened = Opened {
         database_id,
@@ -1084,6 +1155,9 @@ mod tests {
     }
 
     impl Vfs for Faults {
+        fn now(&self) -> std::time::SystemTime {
+            StdVfs.now()
+        }
         fn resolve(&self, path: &Path) -> io::Result<PathBuf> {
             StdVfs.resolve(path)
         }
@@ -1847,12 +1921,14 @@ mod tests {
             checkpoint_revision: Revision(0),
             checkpoint_length: 0,
             checkpoint_digest: [0; 32],
+            history: false,
         };
         let record = Frontier {
             database_id: ID,
             sequence: 0,
             revision: Revision(0),
             log_end: HEADER_END,
+            log_segment: 0,
             frame_digest: digest(ID),
         };
         let longer = |bytes: &[u8]| [bytes, &[0]].concat();

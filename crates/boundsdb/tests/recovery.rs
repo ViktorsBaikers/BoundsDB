@@ -620,8 +620,15 @@ fn frontier_cases() -> Vec<(&'static str, Sim, Expect)> {
     cases.push(("newest damaged at revision 0", sim, Refused("frontier")));
 
     let sim = committed(0);
-    let log = committed(1).read(Path::new(LOG)).unwrap();
-    sim.put(Path::new(LOG), &log);
+    // The log of a store that committed is a 1.1 log, so its boot slots come along.
+    let one = committed(1);
+    for name in [
+        LOG.to_owned(),
+        format!("{DB}/boot-0"),
+        format!("{DB}/boot-1"),
+    ] {
+        sim.put(Path::new(&name), &one.read(Path::new(&name)).unwrap());
+    }
     damage(&sim, "frontier-1");
     cases.push(("newest damaged at revision 0, one frame", sim, Opens(1)));
 
@@ -1918,10 +1925,15 @@ fn repair_is_never_visible_without_its_notice() {
             (database.notices().to_vec(), sim.steps())
         };
         assert!(!expected.is_empty(), "{case}");
-        assert!(
-            case != "three notices" || expected.len() == 3,
-            "{expected:?}"
-        );
+        if case == "three notices" {
+            let kinds: Vec<NoticeKind> = expected.iter().map(|notice| notice.kind).collect();
+            let all = [
+                NoticeKind::NoticesDamaged,
+                NoticeKind::FrontierRecordDamaged,
+                NoticeKind::TailDiscarded,
+            ];
+            assert_eq!(kinds, all);
+        }
         for fault in FAULTS.into_iter().chain(partial) {
             for (at, step) in steps.iter().enumerate() {
                 if matches!(fault, Fault::Partial(_)) && !step.op.starts_with("sync") {

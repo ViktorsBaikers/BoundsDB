@@ -65,7 +65,11 @@ wide_id!(
     /// The identity of a database, set by init.
     DatabaseId,
     /// The identity of a transaction, under which its outcome can be looked up.
-    TransactionId
+    TransactionId,
+    /// The identity of a pin that keeps a snapshot from being reclaimed.
+    PinId,
+    /// The identity of a preview of what a compaction would remove.
+    PreviewId
 );
 number_id!(
     /// The number of commits that a state of the database has behind it.

@@ -49,6 +49,8 @@ struct Script<'a> {
     last: u64,
     /// The revision that the input began at.
     began: Revision,
+    /// How many notices of the database are reported.
+    noticed: usize,
 }
 
 /// Moves a span from the statement to the whole input.
@@ -142,6 +144,15 @@ impl Script<'_> {
         ExitCode::from(exit)
     }
 
+    /// Reports what a statement found, such as the upgrade of a 1.0 store.
+    fn announce(&mut self) {
+        let notices = self.database.notices();
+        for notice in notices.iter().skip(self.noticed) {
+            crate::report(notice);
+        }
+        self.noticed = notices.len();
+    }
+
     fn statement(&mut self, piece: &Piece) -> Result<(), Failure> {
         let number = piece.number;
         if self.refused {
@@ -186,9 +197,11 @@ impl Script<'_> {
             }),
             Outcome::Begun(transaction) => {
                 self.written = Some(0);
+                let revision = prepared.snapshot();
+                let revision = revision.unwrap_or_else(|| self.database.revision());
                 let fields = vec![
                     ("transaction", Json::text(transaction)),
-                    ("revision", Json::text(self.database.revision())),
+                    ("revision", Json::text(revision)),
                     ("implicit", Json::Bool(false)),
                 ];
                 line(number, "begin", fields)
@@ -242,9 +255,15 @@ impl Script<'_> {
                 Err(error) => return Err(self.stop(error, Some(self.last + 1), true)),
             };
             self.last = piece.number;
-            if let Err(Failure { error, output }) = self.statement(&piece) {
+            let result = self.statement(&piece);
+            let failed = result.err().map(|Failure { error, output }| {
                 let ends = output || !self.terminal;
                 let code = self.stop(rebase(error, &piece), Some(piece.number), ends);
+                (code, ends)
+            });
+            // Also when the statement then failed: the store is upgraded for good.
+            self.announce();
+            if let Some((code, ends)) = failed {
                 if ends {
                     return Err(code);
                 }
@@ -329,6 +348,7 @@ pub fn run(path: &Path, command: Option<&str>) -> Result<ExitCode, Error> {
         written: None,
         last: 0,
         began: database.revision(),
+        noticed: database.notices().len(),
     };
     // After an error the database is dropped, which writes no checkpoint.
     if let Err(code) = script.run(command) {

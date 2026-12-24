@@ -203,6 +203,7 @@ fn fill(
             sequence,
             revision: Revision(0),
             log_end: HEADER_END,
+            log_segment: 0,
             frame_digest: header_digest,
         };
         put(vfs, dir, name, &record.encode())?;
@@ -226,6 +227,7 @@ fn fill(
             checkpoint_revision: Revision(0),
             checkpoint_length: 0,
             checkpoint_digest: [0; 32],
+            history: false,
         };
         put_renamed(vfs, dir, TMP_BOOT, name, &slot.encode())?;
         sync_dir(vfs, dir).inspect_err(|_| {
@@ -235,7 +237,7 @@ fn fill(
         })?;
     }
     // Not CORRUPT: a new database has no copy to restore.
-    let verified = verify(vfs, dir, limits::MAX_STORE_BYTES).map_err(|mut error| {
+    let verified = verify(vfs, dir, 2 * limits::MAX_HELD_BYTES).map_err(|mut error| {
         error.code = ErrorCode::IoError;
         error
     });

@@ -12,9 +12,9 @@ use crate::boot::{BOOT_BYTES, Boot};
 use crate::checkpoint::TMP_CHECKPOINT;
 use crate::notice::{self, MAX_NOTICES_BYTES};
 use crate::open::{
-    BOOT, FRONTIER, HEADER_END, LOCK, LOG, NOTICES, REQUIRED, TMP_BOOT, TMP_FRONTIER, TMP_LOG,
-    TMP_NOTICES, boot_slot, corrupt, foreign, frontier_record, header_digest, is_checkpoint_name,
-    names_checkpoint, probe,
+    BOOT, FRONTIER, HEADER_END, LOCK, LOG, NOTICES, REQUIRED, SETTLED_FILES, TMP_BACKUP, TMP_BOOT,
+    TMP_DATA, TMP_FRONTIER, TMP_LOG, TMP_NOTICES, boot_slot, corrupt, foreign, frontier_record,
+    header_digest, is_checkpoint_name, is_data_name, is_segment_name, names_checkpoint, probe,
 };
 use crate::settled::SETTLED;
 
@@ -129,7 +129,8 @@ fn init_can_leave(vfs: &dyn Vfs, dir: &Path, names: &[Option<&str>]) -> Result<b
 fn written_slot(vfs: &dyn Vfs, dir: &Path, index: usize) -> Result<Option<DatabaseId>, Error> {
     let slot = probe(vfs, dir, BOOT[index], BOOT_BYTES)?
         .and_then(|(bytes, length)| boot_slot(&bytes, length, index))
-        .filter(|slot| slot.generation <= 1 && !names_checkpoint(slot));
+        // `init` writes 1.0.
+        .filter(|slot| slot.generation <= 1 && !names_checkpoint(slot) && !slot.history);
     let Some(slot) = slot else {
         return Ok(None);
     };
@@ -156,7 +157,18 @@ fn is_store_name(name: &str) -> bool {
     REQUIRED.contains(&name)
         || matches!(
             name,
-            NOTICES | SETTLED | TMP_BOOT | TMP_NOTICES | TMP_CHECKPOINT | TMP_FRONTIER | TMP_LOG
+            NOTICES
+                | SETTLED
+                | SETTLED_FILES
+                | TMP_BOOT
+                | TMP_NOTICES
+                | TMP_CHECKPOINT
+                | TMP_FRONTIER
+                | TMP_LOG
+                | TMP_DATA
+                | TMP_BACKUP
         )
         || is_checkpoint_name(name)
+        || is_segment_name(name)
+        || is_data_name(name)
 }
