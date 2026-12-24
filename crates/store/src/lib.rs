@@ -9,8 +9,11 @@ pub mod notice;
 mod open;
 mod replay;
 pub mod root;
+mod settled;
 #[cfg(any(test, feature = "fault-injection"))]
 pub mod sim;
+#[cfg(target_os = "linux")]
+mod syncfs;
 pub mod vfs;
 
 use std::path::{Path, PathBuf};
@@ -23,7 +26,7 @@ pub use commit::duplicate_transaction;
 pub use init::doctor_step;
 pub use notice::{Notice, NoticeKind};
 pub use root::{Root, Staged};
-pub use vfs::{StdVfs, Vfs, VfsFile};
+pub use vfs::{Identity, OwnerMode, StdVfs, Vfs, VfsFile};
 
 /// Store limits that tests may lower. A higher value is cut to the limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,9 +84,8 @@ pub struct Health {
 
 /// One open database directory. It holds the lock until it is dropped.
 pub struct Store {
-    // Held for the life of the store: dropping it releases the database.
-    _lock: Box<dyn VfsFile>,
-    vfs: Arc<dyn Vfs>,
+    /// The [`vfs::Guard`], which holds `LOCK`: dropping it releases the database.
+    vfs: Arc<vfs::Guard<Arc<dyn Vfs>>>,
     dir: PathBuf,
     limits: StoreLimits,
     database_id: DatabaseId,
@@ -95,16 +97,45 @@ pub struct Store {
     writer: Mutex<commit::Writer>,
 }
 
+/// What an open store uses in place of the file system.
+fn guarded(vfs: Arc<dyn Vfs>, held: vfs::Held) -> Arc<vfs::Guard<Arc<dyn Vfs>>> {
+    Arc::new(vfs::Guard { vfs, held })
+}
+
+/// A store that committed or made a checkpoint renews the note for what it
+/// wrote, before its lock is released; one that stopped writes after a failure,
+/// other than an append that was cut off again, or that handled a file in place
+/// on a full disk, does not.
+impl Drop for Store {
+    fn drop(&mut self) {
+        // A panic during a commit leaves its outcome unknown.
+        let Ok(writer) = self.writer.get_mut() else {
+            return;
+        };
+        let stopped = writer.read_only && !writer.cut_back;
+        if stopped || writer.in_place || writer.wrote.is_empty() {
+            return;
+        }
+        let mut renew: Vec<&str> = writer.wrote.iter().map(String::as_str).collect();
+        // The place last: see `settled::now`.
+        renew.sort_by_key(|&name| name == settled::PLACE);
+        let kept = [writer.generation, writer.generation.saturating_sub(1)].map(checkpoint::name);
+        let retain =
+            |name: &str| !open::is_checkpoint_name(name) || kept.iter().any(|kept| kept == name);
+        // Without the note the next open only does more.
+        let _ = settled::write(&*self.vfs, &self.dir, None, &renew, retain, false);
+    }
+}
+
 impl Store {
     fn new(
-        vfs: Arc<dyn Vfs>,
+        vfs: Arc<vfs::Guard<Arc<dyn Vfs>>>,
         limits: StoreLimits,
-        (lock, dir, mut opened): (Box<dyn VfsFile>, PathBuf, open::Opened),
+        (dir, mut opened): (PathBuf, open::Opened),
     ) -> Store {
         let limits = limits.capped();
         opened.root.max_bytes = Some(limits.max_store_bytes);
         Store {
-            _lock: lock,
             vfs,
             dir,
             limits,
@@ -122,13 +153,18 @@ impl Store {
         limits: StoreLimits,
         database_id: DatabaseId,
     ) -> Result<Store, Error> {
-        let opened = init::init(&*vfs, path, database_id, init::LOCK_WAIT)?;
-        Ok(Store::new(vfs, limits, opened))
+        let (held, opened) = init::init(&*vfs, path, database_id, init::LOCK_WAIT)?;
+        let (lock, dir) = (held.lock.clone(), held.dir.clone());
+        let vfs = guarded(vfs, held);
+        settled::first(&*vfs, &*lock, &dir)?;
+        Ok(Store::new(vfs, limits, (dir, opened)))
     }
 
     pub fn open(vfs: Arc<dyn Vfs>, path: &Path, limits: StoreLimits) -> Result<Store, Error> {
-        let opened = open::open(&*vfs, path, limits.capped().max_store_bytes)?;
-        Ok(Store::new(vfs, limits, opened))
+        let (held, opened) = open::open(&*vfs, path, limits.capped().max_store_bytes)?;
+        let dir = held.dir.clone();
+        let vfs = guarded(vfs, held);
+        Ok(Store::new(vfs, limits, (dir, opened)))
     }
 
     /// The newest committed state. It never changes once returned.

@@ -23,6 +23,8 @@ impl Database {
     }
 
     /// Creates a database in a directory that is absent or empty.
+    /// The crate's [Durability](crate#durability) section says what a power loss
+    /// can still remove.
     pub fn init(path: &Path) -> Result<Database, Error> {
         let store = Store::init(
             Arc::new(StdVfs),
@@ -34,6 +36,8 @@ impl Database {
     }
 
     /// Opens a database for reading and writing. Only one process holds it.
+    /// The crate's [Durability](crate#durability) section says what a power loss
+    /// can still remove.
     pub fn open(path: &Path) -> Result<Database, Error> {
         let store = Store::open(Arc::new(StdVfs), path, StoreLimits::default())?;
         Ok(Database::new(store))
@@ -68,6 +72,10 @@ impl Database {
     }
 
     /// Writes the state at the newest revision so that opening replays less.
+    ///
+    /// After an `IO_ERROR`, the message either says that every reported commit
+    /// is saved in the directory, or says what to do, because a database that
+    /// was moved, replaced or removed can lack some.
     pub fn checkpoint(&self) -> Result<Revision, Error> {
         self.store.checkpoint()
     }
@@ -75,8 +83,8 @@ impl Database {
     /// Writes a checkpoint and releases the database. A database that stopped
     /// writes is only released.
     ///
-    /// An `IO_ERROR` from here is about the checkpoint alone: every commit that
-    /// was reported is durable.
+    /// An `IO_ERROR` from here is about the checkpoint alone; what it says of
+    /// reported commits is as for [`Database::checkpoint`].
     pub fn close(self) -> Result<(), Error> {
         match self.store.checkpoint() {
             Err(error) if error.code == ErrorCode::ReadOnly => Ok(()),

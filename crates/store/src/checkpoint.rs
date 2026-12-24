@@ -7,11 +7,17 @@ use std::path::Path;
 
 use boundsdb_catalog::{Change, Table};
 use boundsdb_types::{DatabaseId, Error, ErrorCode, Revision, Sha256, TransactionId, limits};
-use boundsdb_wal::{LOG_HEADER_BYTES, MAX_BATCH, Op, RowBlock, field, ops};
+use boundsdb_wal::{FRONTIER_BYTES, LOG_HEADER_BYTES, MAX_BATCH, Op, RowBlock, field, ops};
 
-use crate::boot::Boot;
-use crate::open::{BOOT, LOG, TMP_BOOT, corrupt, remove_if_there, replace, sync_dir, unreadable};
+use crate::boot::{BOOT_BYTES, Boot};
+use crate::commit::{REPLACED, ends_with};
+use crate::open::{
+    BOOT, FRONTIER, LOG, TMP_BOOT, boot_slot, corrupt, frontier_record, names_checkpoint, probe,
+    remove_if_there, replace, space_advice, sync_dir, unreadable, write_error,
+};
 use crate::replay::{Identities, Mark, from_checkpoint};
+use crate::settled::PLACE;
+use crate::vfs::keep_owner_and_mode;
 use crate::{Root, Store, Vfs, VfsFile};
 
 const MAGIC: &[u8; 8] = b"BNDSCKPT";
@@ -123,7 +129,7 @@ impl Out<'_> {
 }
 
 /// The bytes that a checkpoint is written and read in.
-const PIECE: usize = 1 << 20;
+pub(crate) const PIECE: usize = 1 << 20;
 
 fn invalid(error: Error) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, error.message)
@@ -189,14 +195,16 @@ fn encode(
 /// The state of a checkpoint and where it stands in the log.
 pub(crate) type Loaded = (Mark, Option<(Root, Identities)>);
 
-/// Verifies the file that `slot` names and, with `max_bytes`, loads its state.
+/// Verifies the file `name`, which holds what `slot` names, and with
+/// `max_bytes` loads its state.
 pub(crate) fn load(
     vfs: &dyn Vfs,
     dir: &Path,
+    name: &str,
     slot: &Boot,
     max_bytes: Option<u64>,
 ) -> Result<Loaded, Error> {
-    let name = name(slot.generation);
+    let name = name.to_owned();
     let bad = |what: &str| corrupt(&name, what);
     let failed = |error: io::Error| match error.kind() {
         ErrorKind::NotFound | ErrorKind::InvalidData | ErrorKind::UnexpectedEof => {
@@ -301,6 +309,42 @@ fn read_op(file: &dyn VfsFile, at: &mut u64, end: u64) -> Result<Op, ReadError> 
 }
 
 impl Store {
+    /// Whether the files at the path say what an open asks of the boot slots, the
+    /// frontier records, the checkpoints and the end of the log: `rm` or `mv` can
+    /// have removed some and not yet `LOCK`, or another program replaced them.
+    fn is_whole(&self, end: &Mark) -> bool {
+        let vfs = &*self.vfs;
+        let open = |file: &str| vfs.open(&self.dir.join(file));
+        // The generation of a slot of this database whose checkpoint is all there.
+        let slot = |index: usize| {
+            let (bytes, length) = probe(vfs, &self.dir, BOOT[index], BOOT_BYTES).ok()??;
+            let slot = boot_slot(&bytes, length, index)
+                .filter(|slot| slot.database_id == self.database_id)?;
+            let there = !names_checkpoint(&slot)
+                || open(&name(slot.generation))
+                    .and_then(|file| file.length())
+                    .is_ok_and(|length| length == slot.checkpoint_length);
+            there.then_some(slot.generation)
+        };
+        let record = |index: usize| {
+            let (bytes, length) = probe(vfs, &self.dir, FRONTIER[index], FRONTIER_BYTES).ok()??;
+            frontier_record(&bytes, length, index, self.database_id)
+        };
+        let slots = matches!((slot(0), slot(1)), (Some(a), Some(b)) if a.abs_diff(b) == 1);
+        let records = match (record(0), record(1)) {
+            (Some(a), Some(b)) if a.sequence.abs_diff(b.sequence) == 1 => {
+                let newer = if a.sequence > b.sequence { a } else { b };
+                (newer.log_end, newer.frame_digest) == (end.log_end, end.digest)
+            }
+            _ => false,
+        };
+        slots
+            && records
+            && open(LOG)
+                .and_then(|log| ends_with(&*log, end.log_end, &end.digest))
+                .is_ok_and(|held| held)
+    }
+
     /// Writes the state at the newest revision so that opening replays less.
     pub fn checkpoint(&self) -> Result<Revision, Error> {
         let mut writer = self.writer();
@@ -330,33 +374,64 @@ impl Store {
         let vfs = &*self.vfs;
         let (temporary, name) = (self.dir.join(TMP_CHECKPOINT), name(slot.generation));
         let failed = |what: String| {
-            let message = format!(
-                "cannot write the checkpoint: {what}; every commit reported so far is durable"
-            );
+            let held = &self.vfs.held;
+            let mut message = format!("cannot write the checkpoint: {what}");
+            let dir = held.dir.display();
+            // Looked at now: a database that was moved away can lack reported commits.
+            if self.is_whole(&end) {
+                message += &format!(
+                    "; every commit reported so far is saved in {dir}, so do not run it there again"
+                );
+            } else if !what.contains(held.next) {
+                message += &format!(
+                    "; the database in {dir} is no longer all there, or that cannot be checked; \
+                     if nothing was moved, replaced or removed, correct the cause, open it again \
+                     and look up there the identity of each commit before running any of them \
+                     again; otherwise, {}",
+                    held.next
+                );
+            }
             Error::new(ErrorCode::IoError, message)
         };
+        // Asked before anything changes: a checkpoint beside another log would report nothing.
+        let asked = vfs
+            .open(&self.dir.join(LOG))
+            .and_then(|log| ends_with(&*log, end.log_end, &end.digest))
+            .and_then(|whole| match whole {
+                true => Ok(()),
+                false => Err(io::Error::other(REPLACED)),
+            });
+        if let Err(error) = asked {
+            return Err(failed(format!("{error}{}", space_advice(&error))));
+        }
         // A leftover is removed, not truncated: a link there must not redirect.
         let written = remove_if_there(vfs, &temporary)
             .and_then(|()| vfs.create_private(&temporary))
             .and_then(|file| {
                 // The mode of the log, whose content this repeats.
-                file.keep_owner_and_mode(&self.dir.join(LOG))?;
+                keep_owner_and_mode(vfs, &*file, &self.dir.join(LOG))?;
                 encode(&*file, &mut slot, end, &root, &identities)?;
                 file.sync()
             });
         if let Err(error) = written {
             // It can hold the space that the next writes need.
-            let _ = vfs.remove(&temporary);
-            return Err(failed(error.to_string()));
+            if remove_if_there(vfs, &temporary).is_ok() {
+                // The directory holds what it held before.
+                writer.wrote.insert(PLACE.into());
+            }
+            return Err(failed(format!("{error}{}", space_advice(&error))));
         }
 
         // From the first rename on, a failure stops writes until the next open.
         writer.read_only = true;
         let published = vfs
             .rename(&temporary, &self.dir.join(&name))
-            .map_err(|error| Error::new(ErrorCode::IoError, error.to_string()))
+            .map_err(|error| {
+                let message = format!("{error}{}", space_advice(&error));
+                Error::new(ErrorCode::IoError, message)
+            })
             .and_then(|()| sync_dir(vfs, &self.dir))
-            .and_then(|()| load(vfs, &self.dir, &slot, None))
+            .and_then(|()| load(vfs, &self.dir, &self::name(slot.generation), &slot, None))
             .and_then(|_| {
                 let current = BOOT[(slot.generation % 2) as usize];
                 replace(vfs, &self.dir, TMP_BOOT, current, &slot.encode())
@@ -366,8 +441,9 @@ impl Store {
                 let Some(old) = slot.generation.checked_sub(2) else {
                     return Ok(());
                 };
-                remove_if_there(vfs, &self.dir.join(self::name(old)))
-                    .map_err(|error| Error::new(ErrorCode::IoError, error.to_string()))
+                let old = self.dir.join(self::name(old));
+                remove_if_there(vfs, &old)
+                    .map_err(|error| write_error(format!("remove {}", old.display()), error))
             });
         published.map_err(|error| {
             let step = "writes stop until the database is reopened";
@@ -376,6 +452,10 @@ impl Store {
         writer.generation = slot.generation;
         writer.checkpoint_revision = end.revision;
         writer.checkpoint_end = end.log_end;
+        let current = BOOT[(slot.generation % 2) as usize];
+        let written = [current, PLACE].map(String::from);
+        writer.wrote.extend(written);
+        writer.wrote.insert(self::name(slot.generation));
         writer.read_only = false;
         Ok(end.revision)
     }

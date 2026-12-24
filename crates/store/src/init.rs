@@ -1,7 +1,8 @@
 //! Creating a store in an absent or empty directory.
 
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::io::{self, ErrorKind};
+use std::path::Path;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,8 +13,9 @@ use crate::boot::Boot;
 use crate::notice;
 use crate::open::{
     BOOT, FRONTIER, HEADER_END, LOCK, LOG, Lock, NOTICES, Opened, TMP_BOOT, TMP_NOTICES, io_error,
-    sync_dir, take, verify,
+    sync, sync_dir, sync_parent, take, verify, write_error,
 };
+use crate::vfs::{Guard, Held, INIT_AGAIN, OPEN_MOVED, moved};
 use crate::{Vfs, VfsFile};
 
 pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(1);
@@ -29,7 +31,7 @@ fn not_empty(path: &Path) -> Error {
 }
 
 /// Init replaces no file. Unlike every other failure after `LOCK`, this one names no `doctor` step.
-fn taken(path: &Path) -> Error {
+pub(crate) fn taken(path: &Path) -> Error {
     let message = format!(
         "{} exists already and init replaces no file, so init did not finish; \
          use a path that does not exist yet",
@@ -67,14 +69,14 @@ fn take_new(lock: &dyn VfsFile, dir: &Path, wait: Duration) -> Result<(), Error>
 
 fn put(vfs: &dyn Vfs, dir: &Path, name: &str, bytes: &[u8]) -> Result<(), Error> {
     let path = dir.join(name);
-    let written = vfs.create(&path).and_then(|file| {
-        file.write_at(bytes, 0)?;
-        file.sync()
-    });
-    written.map_err(|error| match error.kind() {
+    let written = vfs
+        .create(&path)
+        .and_then(|file| file.write_at(bytes, 0).map(|()| file));
+    let file = written.map_err(|error| match error.kind() {
         ErrorKind::AlreadyExists => taken(&path),
-        _ => io_error(format!("write {}", path.display()), error),
-    })
+        _ => write_error(format!("write {}", path.display()), error),
+    })?;
+    sync(&*file, &path)
 }
 
 fn put_renamed(
@@ -93,7 +95,7 @@ fn put_renamed(
         return Err(taken(&dir.join(found)));
     }
     vfs.rename(&dir.join(temporary), &dir.join(name))
-        .map_err(|error| io_error(format!("rename {temporary} to {name}"), error))
+        .map_err(|error| write_error(format!("rename {temporary} to {name}"), error))
 }
 
 pub(crate) fn init(
@@ -101,7 +103,7 @@ pub(crate) fn init(
     path: &Path,
     database_id: DatabaseId,
     lock_wait: Duration,
-) -> Result<(Lock, PathBuf, Opened), Error> {
+) -> Result<(Held, Opened), Error> {
     let resolved = match vfs.resolve(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => {
             let name = path
@@ -128,7 +130,7 @@ pub(crate) fn init(
     let existed = match vfs.create_dir(&dir) {
         Ok(()) => false,
         Err(error) if error.kind() == ErrorKind::AlreadyExists => true,
-        Err(error) => return Err(io_error(format!("create {}", dir.display()), error)),
+        Err(error) => return Err(write_error(format!("create {}", dir.display()), error)),
     };
     if existed {
         match vfs.list(&dir) {
@@ -144,22 +146,43 @@ pub(crate) fn init(
         }
     }
 
-    let lock = vfs
+    let lock: Lock = vfs
         .create(&dir.join(LOCK))
         .map_err(|error| match error.kind() {
             ErrorKind::AlreadyExists => taken(&dir.join(LOCK)),
-            _ => io_error(format!("create LOCK in {}", dir.display()), error),
-        })?;
-    let unfinished = |mut error: Error| {
-        if error.code != ErrorCode::NotEmpty {
-            let step = doctor_step(&dir);
-            error.message += &format!("; init did not finish, {step} next");
+            _ => write_error(format!("create LOCK in {}", dir.display()), error),
+        })?
+        .into();
+    // One next step: with `LOCK` or the directory gone from PATH, `doctor` there
+    // would look at something else.
+    let unfinished = |mut error: Error, there: io::Result<bool>| {
+        if error.code != ErrorCode::NotEmpty && !error.message.ends_with(INIT_AGAIN) {
+            let step = match there {
+                Ok(false) => INIT_AGAIN.into(),
+                _ => format!("init did not finish, {} next", doctor_step(&dir)),
+            };
+            error.message += &format!("; {step}");
         }
         error
     };
-    take_new(&*lock, &dir, lock_wait).map_err(unfinished)?;
-    let opened = fill(vfs, parent, &dir, database_id).map_err(unfinished)?;
-    Ok((lock, dir, opened))
+    let there = || lock.is_at(&dir.join(LOCK));
+    take_new(&*lock, &dir, lock_wait).map_err(|error| unfinished(error, there()))?;
+    let held = Held::new(vfs, Arc::clone(&lock), &dir, INIT_AGAIN)
+        .and_then(|held| {
+            let gone = || moved(&dir, INIT_AGAIN).to_string();
+            held.ok_or_else(|| Error::new(ErrorCode::IoError, gone()))
+        })
+        .map_err(|error| unfinished(error, there()))?;
+    let guard = Guard { vfs, held };
+    let opened = guard
+        .held
+        .ask()
+        .map_err(|error| Error::new(ErrorCode::IoError, error.to_string()))
+        .and_then(|()| fill(&guard, parent, &dir, database_id))
+        .map_err(|error| unfinished(error, guard.held.is_there()))?;
+    let mut held = guard.held;
+    held.next = OPEN_MOVED;
+    Ok((held, opened))
 }
 
 /// Writes every store file of a locked, empty directory.
@@ -188,8 +211,12 @@ fn fill(
     put_renamed(vfs, dir, TMP_NOTICES, NOTICES, &none)?;
     sync_dir(vfs, dir)?;
     // Boot slots come last: a store whose parent entry is not durable has none.
-    sync_dir(vfs, parent).map_err(|mut error| {
-        error.message += "; a new store in that parent needs a path that does not exist yet";
+    sync_parent(vfs, dir, parent).map_err(|mut error| {
+        // Without a boot slot `doctor` finds nothing to open. The refusal of the
+        // guard names this step itself.
+        if !error.message.ends_with(INIT_AGAIN) {
+            error.message += &format!("; {INIT_AGAIN}");
+        }
         error
     })?;
     for (generation, name) in (0..).zip(BOOT) {

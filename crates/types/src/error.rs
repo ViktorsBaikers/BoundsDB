@@ -38,12 +38,12 @@ const REOPEN: &str = "Drop this handle, reopen the database, look up the transac
 codes! {
     /// The text is not a statement; correct it at the span.
     SyntaxError = "SYNTAX_ERROR", 2, "Correct the statement at the named position; if nothing is mistyped there, this form is not supported, and `boundsdb help sql` lists those that are.";
-    /// SQL that BoundsDB does not have; rewrite it.
-    Unsupported = "UNSUPPORTED", 2, "Rewrite it within the supported subset, which `boundsdb help sql` lists.";
+    /// SQL that BoundsDB does not have, or a text value that a CAST would have to round.
+    Unsupported = "UNSUPPORTED", 2, "Rewrite it within the supported subset, which `boundsdb help sql` lists, or, when the message is about a value, use another type or filter the value out.";
     /// A limit of [`limits`](crate::limits), named in the `limit` detail, was passed.
     LimitExceeded = "LIMIT_EXCEEDED", 2, "Split or shorten the input.";
     /// A value or call that is not accepted as it stands.
-    InvalidArgument = "INVALID_ARGUMENT", 2, "Correct the named argument and run it again.";
+    InvalidArgument = "INVALID_ARGUMENT", 2, "Correct what the message names, then run again only what was not reported as committed.";
     /// No table has this name.
     UnknownTable = "UNKNOWN_TABLE", 2, "Use the name of an existing table, or create it first.";
     /// The table has no column of this name.
@@ -79,7 +79,7 @@ codes! {
     /// This handle takes no more writes; reopen and look up the identity.
     ReadOnly = "READ_ONLY", 5, REOPEN;
     /// The system refused a file operation or an output.
-    IoError = "IO_ERROR", 5, "Fix the cause, then follow the message if it names a step, and otherwise run the command again.";
+    IoError = "IO_ERROR", 5, "Fix the cause, then follow the message if it names a step, and otherwise run again only what was not reported as committed.";
     /// The stored files are damaged; keep them and restore a copy.
     Corrupt = "CORRUPT", 5, "Keep the files as they are and restore a copy.";
     /// The files have a format that this build does not read.
@@ -170,7 +170,8 @@ impl Error {
         }
         match self.detail("limit") {
             Some("MAX_LOG_SINCE_CHECKPOINT") => {
-                "Run `boundsdb sql PATH -c \"\"` or call `Database::checkpoint`, then retry."
+                "Run `boundsdb sql PATH -c \"\"` or call `Database::checkpoint`, then run again only \
+                 what was not reported as committed."
             }
             Some("MAX_STORE_BYTES") => "Load less, drop a table or use a new store.",
             Some("MAX_COMMITS") => {
@@ -257,7 +258,12 @@ mod tests {
             (
                 ErrorCode::IoError,
                 "Fix the cause, then follow the message if it names a step, and otherwise run \
-                 the command again",
+                 again only what was not reported as committed",
+            ),
+            (
+                ErrorCode::InvalidArgument,
+                "Correct what the message names, then run again only what was not reported as \
+                 committed",
             ),
             (
                 ErrorCode::Corrupt,
@@ -281,6 +287,9 @@ mod tests {
         ];
         let action = Error::new(ErrorCode::Unsupported, "").action().to_owned();
         assert!(action.contains("`boundsdb help sql`"), "{action}");
+        let value =
+            "or, when the message is about a value, use another type or filter the value out.";
+        assert!(action.ends_with(value), "{action}");
         let listed = "`boundsdb help sql` lists those that are";
         assert!(
             Error::new(ErrorCode::SyntaxError, "")
@@ -295,7 +304,8 @@ mod tests {
         let limits = [
             (
                 "MAX_LOG_SINCE_CHECKPOINT",
-                "`boundsdb sql PATH -c \"\"` or call `Database::checkpoint`",
+                "`boundsdb sql PATH -c \"\"` or call `Database::checkpoint`, then run again only \
+                 what was not reported as committed",
             ),
             (
                 "MAX_STORE_BYTES",

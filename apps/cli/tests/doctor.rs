@@ -102,10 +102,12 @@ fn failed_closing_checkpoint_is_a_notice() {
     assert_eq!(child.wait().unwrap().code(), Some(0), "{err}");
     assert_eq!(err.lines().count(), 1, "{err}");
     is_notice(err.trim_end(), "CHECKPOINT_FAILED");
-    assert!(
-        err.contains("every commit reported so far is durable"),
-        "{err}"
-    );
+    let action = "\"action\":\"Follow the message if it names a step, and fix the cause before the next \
+                  command.\"";
+    assert!(err.contains(action), "{err}");
+    let saved = "; every commit reported so far is saved in ";
+    let again = ", so do not run it there again\"";
+    assert!(err.contains(saved) && err.contains(again), "{err}");
 
     fs::remove_dir(blocked).unwrap();
     let (health, err) = run("doctor", &path, &[]);

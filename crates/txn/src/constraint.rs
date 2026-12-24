@@ -41,3 +41,44 @@ pub(crate) fn hold(table: &Table, check: &dyn RowCheck, row: Row<'_>) -> Result<
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use boundsdb_types::{ColumnAt, ConstraintId, DataType, FieldId, TableId};
+
+    use super::*;
+
+    struct FailedCast;
+
+    impl RowCheck for FailedCast {
+        fn eval(&self, _: &Expr, _: Row<'_>) -> Result<Value, Error> {
+            let mut error = Error::new(ErrorCode::TypeMismatch, "");
+            error.unnamed_column = Some(ColumnAt::Field(FieldId(1)));
+            Err(error)
+        }
+    }
+
+    #[test]
+    fn a_failed_check_leaves_no_column_to_name() {
+        let kind = ExprKind::Field(FieldId(1));
+        let data_type = DataType::Text;
+        let check = Check {
+            id: ConstraintId(2),
+            expr: Expr { data_type, kind },
+        };
+        let table = Table {
+            id: TableId(1),
+            name: "t".into(),
+            next_field_id: 2,
+            columns: Vec::new(),
+            keys: Vec::new(),
+            checks: vec![check],
+        };
+        let row = Row {
+            fields: &[],
+            values: &[],
+        };
+        let error = hold(&table, &FailedCast, row).unwrap_err();
+        assert_eq!(error.unnamed_column, None);
+    }
+}

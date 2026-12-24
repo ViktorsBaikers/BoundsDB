@@ -1,15 +1,17 @@
 //! The commit steps. Nothing is reported before the log and then the frontier
 //! are durable.
 
-use std::io;
+use std::collections::BTreeSet;
+use std::io::{self, ErrorKind};
 use std::sync::{Arc, MutexGuard, PoisonError};
 
 use boundsdb_types::{Digest, Error, ErrorCode, Revision, TransactionId, limit_exceeded};
-use boundsdb_wal::{Frame, Frontier};
+use boundsdb_wal::{Frame, Frontier, frame::FRAME_TRAILER_BYTES};
 
-use crate::open::{FRONTIER, LOG};
+use crate::open::{FRONTIER, HEADER_END, LOG, space_advice};
 use crate::replay::Identities;
-use crate::{Staged, Store};
+use crate::vfs::moved;
+use crate::{Staged, Store, Vfs, VfsFile};
 
 /// What the next commit builds on. Guarded by the writer mutex.
 pub(crate) struct Writer {
@@ -29,17 +31,54 @@ pub(crate) struct Writer {
     pub read_only: bool,
     /// The identity of the commit that failed once its write had begun.
     pub uncertain: Option<TransactionId>,
+    /// What this store wrote since it opened, for the note at its drop.
+    pub wrote: BTreeSet<String>,
+    /// The open handled a file in place on a full disk.
+    pub in_place: bool,
+    /// Writes stopped, but the log was cut back to its committed end and synced.
+    pub cut_back: bool,
 }
 
 const RETRY: &str = "reopen, look up the identity, and retry only what is not committed";
+/// What a log that does not end as the store holds it is.
+pub(crate) const REPLACED: &str =
+    "the log was cut short, damaged or replaced while the database was in use";
+
+/// Whether the log reaches `log_end` and holds `digest` there, the one that ends
+/// what is committed.
+pub(crate) fn ends_with(log: &dyn VfsFile, log_end: u64, digest: &Digest) -> io::Result<bool> {
+    if log.length()? < log_end {
+        return Ok(false);
+    }
+    // An end marker follows the digest of a frame; the header ends with its own.
+    let back = match log_end {
+        HEADER_END => digest.len(),
+        _ => FRAME_TRAILER_BYTES,
+    };
+    let mut found: Digest = [0; 32];
+    log.read_at(&mut found, log_end - back as u64)?;
+    Ok(found == *digest)
+}
 
 fn io_failed(step: &str, error: io::Error) -> Error {
-    let message = format!("cannot {step}: {error}; {RETRY}");
+    let advice = match space_advice(&error) {
+        "" => "; ".into(),
+        first => format!("{first}, then "),
+    };
+    let message = format!("cannot {step}: {error}{advice}{RETRY}");
+    Error::new(ErrorCode::IoError, message)
+}
+
+/// A failure before the first write of a commit.
+fn unwritten(step: &str, error: io::Error) -> Error {
+    let advice = space_advice(&error);
+    let message = format!("cannot {step}: {error}{advice}; this transaction was not committed");
     Error::new(ErrorCode::IoError, message)
 }
 
 fn uncertain(step: &str, error: io::Error) -> Error {
-    let message = format!("cannot {step}: {error}; the commit may or may not be durable");
+    let advice = space_advice(&error);
+    let message = format!("cannot {step}: {error}{advice}; the commit may or may not be durable");
     Error::new(ErrorCode::CommitUnknown, message)
 }
 
@@ -75,7 +114,7 @@ impl Store {
     fn append(&self, id: TransactionId, staged: Staged) -> Result<Revision, Error> {
         let mut writer = self.writer();
         if writer.read_only {
-            let message = "writes stopped after an earlier failed commit";
+            let message = "writes stopped after an earlier failed commit or checkpoint";
             return Err(Error::new(ErrorCode::ReadOnly, message));
         }
         if let Some(&revision) = writer.identities.get(&id) {
@@ -121,23 +160,45 @@ impl Store {
         };
 
         // Both files are opened before the first write, so a failure here is harmless.
-        let log = self.vfs.open(&self.dir.join(LOG));
-        let log = log.map_err(|e| io_failed("open the log", e))?;
-        let slot = FRONTIER[(sequence % 2) as usize];
-        let slot = self.vfs.open(&self.dir.join(slot));
-        let slot = slot.map_err(|e| io_failed("open the frontier", e))?;
-        let length = log.length().map_err(|e| io_failed("read the log", e))?;
-        if length < writer.log_end {
+        let open = |file: &str, step| {
+            self.vfs.open(&self.dir.join(file)).map_err(|error| {
+                // A file that is gone, or is no regular file any more, tells of a move or
+                // removal that can have taken more.
+                let error = match error.kind() {
+                    ErrorKind::NotFound | ErrorKind::InvalidData => {
+                        moved(&self.vfs.held.dir, self.vfs.held.next)
+                    }
+                    _ => error,
+                };
+                unwritten(step, error)
+            })
+        };
+        let log = open(LOG, "open the log")?;
+        let slot = open(FRONTIER[(sequence % 2) as usize], "open the frontier")?;
+        let whole = ends_with(&*log, writer.log_end, &writer.digest)
+            .map_err(|e| unwritten("read the log", e))?;
+        if !whole {
             writer.read_only = true;
-            let message = "the log is shorter than its committed end";
+            let message = format!("{REPLACED}; this transaction was not committed");
             return Err(Error::new(ErrorCode::Corrupt, message).with("file", LOG));
         }
 
         // Any failure from here stops writes until the next open.
         writer.read_only = true;
         writer.uncertain = Some(id);
-        log.write_at(&bytes, writer.log_end)
-            .map_err(|e| io_failed("append to the log", e))?;
+        if let Err(error) = log.write_at(&bytes, writer.log_end) {
+            // Only after a cut that was synced may the note vouch for the log: the next
+            // commit over a range that a failed sync lost would not reach the disk.
+            if log
+                .truncate(writer.log_end)
+                .and_then(|()| log.sync())
+                .is_ok()
+            {
+                writer.wrote.insert(LOG.into());
+                writer.cut_back = true;
+            }
+            return Err(io_failed("append to the log", error));
+        }
         log.sync().map_err(|e| uncertain("sync the log", e))?;
         slot.write_at(&record.encode(), 0)
             .map_err(|e| uncertain("write the frontier", e))?;
@@ -149,6 +210,8 @@ impl Store {
         writer.log_end = end;
         writer.digest = digest;
         writer.sequence = sequence;
+        let slot = FRONTIER[(sequence % 2) as usize];
+        writer.wrote.extend([LOG, slot].map(String::from));
         writer.read_only = false;
         writer.uncertain = None;
         Ok(revision)
@@ -170,7 +233,8 @@ mod tests {
     use boundsdb_types::limits;
 
     use super::*;
-    use crate::sim::{FAULTS, Image, Loss, Sim};
+    use crate::sim::{FAULTS, Fault, Image, Loss, Sim};
+    use crate::{NoticeKind, Vfs};
 
     const ID: DatabaseId = DatabaseId([1; 16]);
     const ROWS: u64 = 20;
@@ -249,7 +313,7 @@ mod tests {
     /// Opens, commits three times, and reopens after each commit with and
     /// without a power loss.
     fn commits(fs: &Sim, acked: &Acked, case: &str) {
-        let disk = fs.crash(None);
+        let disk = fs.crash(None).mounted();
         let store = open(&disk).unwrap_or_else(|e| panic!("{case}: {e}"));
         let mut acked = check(&disk, &store, acked, case);
         for id in 10..13 {
@@ -309,7 +373,7 @@ mod tests {
     }
 
     fn new_state(seen: &mut Vec<State3>, fs: &Sim, acked: &Acked, made: bool) -> bool {
-        let fs = fs.image();
+        let fs = fs.state_key();
         let new = !seen
             .iter()
             .any(|(f, a, m)| *f == fs && a == acked && *m == made);
@@ -329,7 +393,7 @@ mod tests {
             }
             let case = format!("{case}, power loss {power}");
             // Only an init that was never reported may leave no database.
-            if let Err(error) = open(&fs.crash(None)) {
+            if let Err(error) = open(&fs.crash(None).mounted()) {
                 let unfinished = !made && error.code == ErrorCode::NotADatabase;
                 assert!(unfinished, "{case}: {error}");
                 continue;
@@ -359,7 +423,7 @@ mod tests {
                         // Still nothing was reported for this init.
                         if !made
                             && opened.is_err()
-                            && matches!(open(&fs.crash(None)),
+                            && matches!(open(&fs.crash(None).mounted()),
                                 Err(e) if e.code == ErrorCode::NotADatabase)
                         {
                             continue;
@@ -402,9 +466,15 @@ mod tests {
             for after in 0.. {
                 let disk = Sim::new();
                 disk.arm(after, mode);
-                let made = init(&disk).is_ok();
-                let fired = disk.disarm().fired;
+                let found = init(&disk);
+                let report = disk.disarm();
+                let (made, fired) = (found.is_ok(), report.fired);
                 let case = format!("init {mode:?} at {after}");
+                // A failure to write the note is ignored.
+                if fired && report.op == "sync" && disk.steps()[after].name != "settled" {
+                    let message = found.err().expect("a file sync fails").message;
+                    assert!(message.starts_with("cannot sync /db/"), "{case}: {message}");
+                }
                 recovers(&disk, &Vec::new(), made, &mut seen, &case);
                 if !fired {
                     break;
@@ -445,6 +515,118 @@ mod tests {
                     break;
                 }
             }
+        }
+    }
+
+    /// The files of `from` on an empty disk, as a program that syncs nothing
+    /// copies them.
+    fn unsynced_copy(from: &Sim) -> Sim {
+        let disk = Sim::new();
+        let dir = Path::new("/db");
+        disk.create_dir(dir).unwrap();
+        for (name, bytes) in from.files(dir) {
+            let file = disk.create(&dir.join(name)).unwrap();
+            file.write_at(&bytes, 0).unwrap();
+        }
+        disk
+    }
+
+    #[test]
+    fn copied_store_keeps_commits_after_power_loss() {
+        // Checkpoints, a frame beyond the frontier, bytes after the last frame.
+        for source_kind in [
+            (0, false, false),
+            (1, false, false),
+            (2, false, false),
+            (0, false, true),
+            (0, true, true),
+        ] {
+            let (checkpoints, beyond, tail) = source_kind;
+            let source = Sim::new();
+            let store = init(&source).unwrap();
+            let mut acked = vec![(1, commit(&store, 1).unwrap().0)];
+            if checkpoints > 0 {
+                store.checkpoint().unwrap();
+            }
+            if checkpoints > 1 {
+                acked.push((2, commit(&store, 2).unwrap().0));
+                store.checkpoint().unwrap();
+            }
+            if beyond {
+                // The record of this commit is put back to what it was before.
+                let before = source.crash(None);
+                acked.push((2, commit(&store, 2).unwrap().0));
+                let slot = FRONTIER[(store.writer().sequence % 2) as usize];
+                let slot = Path::new("/db").join(slot);
+                source.put(&slot, &before.read(&slot).unwrap());
+            }
+            drop(store);
+            if tail {
+                let log = Path::new("/db/log-00000001");
+                let mut bytes = source.read(log).unwrap();
+                bytes.extend([7; 9]);
+                source.put(log, &bytes);
+            }
+            let made = acked.clone();
+
+            let disk = unsynced_copy(&source);
+            let before = disk.steps().len();
+            let store = open(&disk).unwrap();
+            let noticed: Vec<NoticeKind> = store.notices().iter().map(|n| n.kind).collect();
+            let cut = &[NoticeKind::TailDiscarded][..usize::from(tail)];
+            assert_eq!(noticed, cut, "{source_kind:?}");
+            let steps = disk.steps().split_off(before);
+            // Before a commit syncs the log and a frontier slot again, and after.
+            for committed in [false, true] {
+                if committed {
+                    acked.push((4, commit(&store, 4).unwrap().0));
+                }
+                for loss in Loss::all().chain(Loss::further(disk.unsynced_entries())) {
+                    let left = disk.crash(Some(loss));
+                    let case = format!("{source_kind:?}, commit {committed}, {loss:?}");
+                    let found = open(&left).unwrap_or_else(|e| panic!("{case}: {e}"));
+                    assert_eq!(found.notices(), [], "{case}");
+                    check(&left, &found, &acked, &case);
+                }
+            }
+            drop(store);
+
+            // A write or sync of the open that fails loses nothing that a later
+            // open and commit report.
+            let mut parents = 0;
+            for (at, step) in steps.iter().enumerate() {
+                let synced = step.op.starts_with("sync");
+                if !synced && step.op != "write" {
+                    continue;
+                }
+                let case = format!("{source_kind:?}, {} at {at}", step.op);
+                let disk = unsynced_copy(&source);
+                disk.arm(at, Fault::Fail);
+                let failed = open(&disk).err();
+                disk.disarm();
+                if let Some(error) = failed {
+                    assert_eq!(error.code, ErrorCode::IoError, "{case}: {error}");
+                    assert!(!error.message.contains("copy it"), "{case}: {error}");
+                    assert!(error.message.starts_with("cannot "), "{case}: {error}");
+                    // The parent of `/db` is the root, which has no file name.
+                    if synced && step.name.is_empty() {
+                        parents += 1;
+                        let named = "cannot sync the directory / that holds the database:";
+                        assert!(error.message.starts_with(named), "{case}: {error}");
+                    }
+                }
+                let disk = disk.mounted();
+                let found = open(&disk).unwrap_or_else(|e| panic!("{case}: {e}"));
+                let mut acked = check(&disk, &found, &made, &case);
+                acked.push((4, commit(&found, 4).unwrap().0));
+                for loss in Loss::all().chain(Loss::further(disk.unsynced_entries())) {
+                    let left = disk.crash(Some(loss));
+                    let case = format!("{case}, {loss:?}");
+                    let found = open(&left).unwrap_or_else(|e| panic!("{case}: {e}"));
+                    check(&left, &found, &acked, &case);
+                }
+            }
+            assert_eq!(parents, 1, "{source_kind:?}");
         }
     }
 

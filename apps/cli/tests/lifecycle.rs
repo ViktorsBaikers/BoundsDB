@@ -133,6 +133,7 @@ fn init_doctor_reopen() {
             "frontier-1",
             "log-00000001",
             "notices",
+            "settled",
         ];
         assert_eq!(names, expected.map(OsString::from));
         let before = snapshot(&path);
@@ -271,7 +272,16 @@ fn second_process_gets_db_busy_and_changes_nothing() {
 
     let held = temp.0.join("held");
     let database = boundsdb::Database::init(&held).unwrap();
-    refuses("doctor", &held, 5, "DB_BUSY");
+    let linked = "a hard-link copy";
+    let error = refuses("doctor", &held, 5, "DB_BUSY");
+    assert!(!error.contains(linked), "{error}");
+    // A copy shares `LOCK`, so the database that is open can be that one.
+    #[cfg(unix)]
+    {
+        fs::hard_link(held.join("LOCK"), temp.0.join("second")).unwrap();
+        let error = refuses("doctor", &held, 5, "DB_BUSY");
+        assert!(error.contains(linked), "{error}");
+    }
     drop(database);
 
     // The lock is taken before any judgement of the files.
@@ -402,6 +412,8 @@ fn unfinished_init_is_named() {
 
     let store = temp.0.join("store");
     succeeds("init", &store);
+    // Init writes the note last, so an unfinished one has none.
+    fs::remove_file(store.join("settled")).unwrap();
     fs::remove_file(store.join("boot-1")).unwrap();
     unfinished(&store);
     fs::remove_file(store.join("boot-0")).unwrap();
@@ -425,7 +437,7 @@ fn unfinished_init_is_named() {
 
     for missing in ["boot-0", "boot-1"] {
         let dir = self::store(&temp, &format!("one-{missing}"));
-        remove(&dir, &[missing]);
+        remove(&dir, &["settled", missing]);
         unfinished(&dir);
     }
     // One slot left: it, the log header and both records must be as init left them.
@@ -436,7 +448,7 @@ fn unfinished_init_is_named() {
         ("frontier-1", "boot-1"),
     ] {
         let dir = self::store(&temp, &format!("damaged-{name}"));
-        remove(&dir, &["boot-1"]);
+        remove(&dir, &["settled", "boot-1"]);
         // Byte 20 is part of a random identity, so it is flipped, not set.
         let byte = fs::read(dir.join(name)).unwrap()[20];
         patch(&dir.join(name), 20, byte ^ 1);
@@ -452,17 +464,17 @@ fn unfinished_init_is_named() {
     corrupt(&dir, "frontier-0");
 
     let dir = self::store(&temp, "user-file");
-    remove(&dir, &["boot-0", "boot-1"]);
+    remove(&dir, &["settled", "boot-0", "boot-1"]);
     fs::write(dir.join("notes.txt"), "keep").unwrap();
     corrupt(&dir, "boot-0");
 
     let dir = self::store(&temp, "checkpoint");
-    remove(&dir, &["boot-0", "boot-1"]);
+    remove(&dir, &["settled", "boot-0", "boot-1"]);
     fs::write(dir.join("checkpoint-0000000000000001"), "x").unwrap();
     corrupt(&dir, "boot-0");
 
     let dir = self::store(&temp, "interrupted");
-    remove(&dir, &["boot-0", "boot-1"]);
+    remove(&dir, &["settled", "boot-0", "boot-1"]);
     fs::write(dir.join("tmp-boot"), "").unwrap();
     unfinished(&dir);
     remove(&dir, &["notices"]);
@@ -538,7 +550,7 @@ fn unreadable_files_are_io_errors(temp: &Temp) {
         check(&whole, name);
     }
     let partial = store(temp, "unreadable-partial");
-    remove(&partial, &["boot-0", "boot-1"]);
+    remove(&partial, &["settled", "boot-0", "boot-1"]);
     check(&partial, "frontier-0");
     check(&partial, "log-00000001");
     fs::write(partial.join("notes.txt"), "keep").unwrap();

@@ -25,3 +25,7 @@ result_large_err = "allow"
 overflow-checks = true
 codegen-units = 1
 strip = "symbols"
+
+# The crash suites run every file operation; this keeps them short.
+[profile.test]
+opt-level = 1

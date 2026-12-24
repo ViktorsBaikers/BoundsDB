@@ -82,8 +82,11 @@ fn run(args: &[OsString]) -> Result<ExitCode, Error> {
                     ("doctor", [flag, id]) if flag == "--transaction" => {
                         doctor::run(path, Some(text(id)?)).map(done)
                     }
-                    ("sql", [flag, ..]) if flag == "-c" => Err(refuse(args, 4)),
-                    ("doctor", [flag, ..]) if flag == "--transaction" => Err(refuse(args, 4)),
+                    ("sql" | "doctor", [option]) if is_option(name, option) => {
+                        let fault = format!("`{}` lacks its value", option.display());
+                        Err(usage(Some(fault)))
+                    }
+                    ("sql" | "doctor", [flag, ..]) if is_option(name, flag) => Err(refuse(args, 4)),
                     _ => Err(refuse(args, 2)),
                 }
             }

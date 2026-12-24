@@ -97,6 +97,8 @@ fn golden(store: &str) -> PathBuf {
         .join(store)
 }
 
+/// Every file of the format. The note `settled` is local to where a store
+/// stands and no part of it.
 fn files(dir: &Path) -> Files {
     fs::read_dir(dir)
         .unwrap_or_else(|error| panic!("{}: {error}", dir.display()))
@@ -105,6 +107,7 @@ fn files(dir: &Path) -> Files {
             let name = entry.file_name().into_string().unwrap();
             (name, fs::read(entry.path()).unwrap())
         })
+        .filter(|(name, _)| name != "settled")
         .collect()
 }
 

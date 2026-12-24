@@ -1,12 +1,11 @@
 //! Crashes over a simulated disk. What must be there after one is derived from
 //! what the process was told, never from what the next open returns.
 //!
-//! Excluded by DEC-017, and never built here: a sync of the parent of PATH by
-//! another program that failed before PATH existed for `init`, or between
-//! init's creation of PATH and its own sync.
+//! A file system that failed to take metadata is stopped until the next mount.
 #![cfg(feature = "fault-injection")]
 
 use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -17,6 +16,7 @@ use boundsdb::{
     Database, DatabaseId, Error, ErrorCode, NoticeKind, Outcome, Revision, StoreLimits,
     TransactionId, Value,
 };
+use boundsdb_store::Vfs;
 use boundsdb_store::boot::Boot;
 use boundsdb_store::sim::{Entries, FAULTS, Fault, Image, Kept, Loss, Sim, Step};
 use boundsdb_wal::Frontier;
@@ -284,7 +284,7 @@ fn second(sim: &Sim, model: &mut Model, case: &str) {
 /// the doubtful commit again under its identity, goes on, and keeps it all
 /// through a power loss.
 fn goes_on(sim: &Sim, mut model: Model, case: &str) {
-    let sim = sim.crash(None);
+    let sim = sim.crash(None).mounted();
     sim.set_free(None);
     let doubtful = model.doubtful;
     let database = match open(&sim) {
@@ -374,7 +374,7 @@ fn keep(
     found: &mut Vec<Crash>,
 ) {
     for (loss, sim) in outcomes {
-        if seen.insert((sim.image(), model.clone())) {
+        if seen.insert((sim.state_key(), model.clone())) {
             let case = format!("{case}, {loss:?}");
             let model = model.clone();
             found.push(Crash { sim, model, case });
@@ -408,13 +408,12 @@ fn each(states: &[Crash], one: impl Fn(&Crash) + Sync) {
 }
 
 /// Every kind of operation of the disk but the cut.
-const OPERATIONS: [&str; 15] = [
+const OPERATIONS: [&str; 18] = [
     "resolve",
     "mkdir",
     "create",
     "open",
     "lock",
-    "is_at",
     "length",
     "read",
     "write",
@@ -424,6 +423,10 @@ const OPERATIONS: [&str; 15] = [
     "list",
     "sync_dir",
     "keep_mode",
+    "open_dir",
+    "save_all",
+    "identity",
+    "place",
 ];
 
 #[test]
@@ -838,13 +841,14 @@ fn replayed_frame_is_rewritten_before_sync() {
     let steps = sim.steps();
     let rewritten = steps
         .iter()
-        .position(|s| s.op == "write" && s.name.starts_with("log") && s.offset == offset)
-        .expect("the frame is written again");
-    let synced = rewritten + step(&steps[rewritten..], "sync", "log");
-    assert!(synced < step(&steps, "write", "frontier"), "{steps:?}");
+        .position(|s| s.op == "write" && s.name == "tmp-log" && s.offset == offset)
+        .expect("the frame is written into a new file");
+    let synced = rewritten + step(&steps[rewritten..], "sync", "tmp-log");
+    let renamed = synced + step(&steps[synced..], "rename", "log");
+    assert!(renamed < step(&steps, "write", "tmp-frontier"), "{steps:?}");
     drop(database);
 
-    // Without the rewrite, the sync would have saved nothing of the frame.
+    // In place, the sync would have saved nothing of the frame.
     let sim = sim.crash(Some(Loss::TOTAL));
     let database = open(&sim).unwrap();
     assert_eq!(database.revision().0, 3);
@@ -889,13 +893,32 @@ fn failed_sync_is_commit_unknown_then_resolved() {
         assert_eq!(found, Some(Revision(1)), "{case}");
         let next = commit(&database, 4).unwrap_err();
         assert_eq!(next.code, ErrorCode::ReadOnly, "{case}: {next}");
+        let stopped = "writes stopped after an earlier failed commit or checkpoint";
+        assert_eq!(next.message, stopped, "{case}");
         let refused = database.checkpoint().unwrap_err();
         assert_eq!(refused.code, ErrorCode::ReadOnly, "{case}: {refused}");
-        let image = sim.image();
+        let (image, before) = (sim.image(), sim.steps().len());
         database
             .close()
             .unwrap_or_else(|e| panic!("{case}: close: {e}"));
-        assert!(sim.image() == image, "{case}: close wrote");
+        if tried.is_empty() {
+            // The append was cut off again, so the close may renew the note.
+            let writes = ["write", "truncate", "sync", "sync_dir", "rename", "remove"];
+            let mut steps = sim.steps().split_off(before);
+            let syncs = ["sync", "sync_dir", "save_all"];
+            assert!(
+                steps.iter().all(|s| !syncs.contains(&s.op)),
+                "{case}: {steps:?}"
+            );
+            steps.retain(|s| writes.contains(&s.op) || s.op == "create");
+            assert!(!steps.is_empty(), "{case}: no note");
+            assert!(
+                steps.iter().all(|s| s.name == "settled"),
+                "{case}: {steps:?}"
+            );
+        } else {
+            assert!(sim.image() == image, "{case}: close wrote");
+        }
 
         for loss in [None, Some(Loss::TOTAL)] {
             let sim = sim.crash(loss);
@@ -924,16 +947,12 @@ fn failed_sync_is_commit_unknown_then_resolved() {
 
 #[test]
 fn failed_sync_that_drops_growth_survives_a_power_loss() {
-    let (at_sync, open_steps) = {
+    let at_sync = {
         let sim = committed(2);
         let database = open(&sim).unwrap();
         let before = sim.steps().len();
         commit(&database, 3).unwrap();
-        let at = step(&sim.steps()[before..], "sync", "log");
-        drop(database);
-        let sim = committed(2);
-        open(&sim).unwrap();
-        (at, sim.steps().len())
+        step(&sim.steps()[before..], "sync", "log")
     };
     // The sync saves the data of the frame and loses the new length of the log.
     let failed = || {
@@ -956,41 +975,31 @@ fn failed_sync_that_drops_growth_survives_a_power_loss() {
     drop(holds(&sim, "replay"));
     holds(&sim.crash(Some(Loss::TOTAL)), "after a power loss");
 
-    // A crash of the replaying open leaves at most one byte after the frame,
-    // which the next open discards and names.
-    let mut named = false;
-    for after in 0..open_steps + 8 {
+    // A crash of the replaying open leaves nothing after the frame: the log is
+    // replaced whole, so no byte is ever written behind it.
+    for after in 0.. {
         let sim = failed();
-        let end = log_length(&sim) as u64;
+        let end = log_length(&sim);
         sim.arm(after, Fault::Stop);
         let _ = open(&sim);
         if !sim.disarm().fired {
             break;
         }
-        let longer = log_length(&sim) as u64 - end;
-        assert!(longer <= 1, "{after}");
+        assert_eq!(log_length(&sim), end, "{after}");
         let sim = sim.crash(None);
         let database = holds(&sim, &format!("stop at {after}"));
-        if longer == 1 {
-            let tail = database
-                .notices()
-                .iter()
-                .find(|n| n.kind == NoticeKind::TailDiscarded);
-            let tail = tail.expect("the byte is named");
-            assert_eq!((tail.offset, tail.length), (end, 1));
-            named = true;
-        }
+        assert_eq!(database.notices(), [], "{after}");
         drop(database);
         holds(
             &sim.crash(Some(Loss::TOTAL)),
             &format!("stop at {after}, power loss"),
         );
     }
-    assert!(named);
 }
 
 /// Three opens in a row on the disk as it is, full or not.
 fn opens_again(sim: &Sim, revision: u64, case: &str) {
+    let sim = &sim.clone().mounted();
     for again in 0..3 {
         let database = open(sim).unwrap_or_else(|e| panic!("{case}: open {again}: {e}"));
         assert_eq!(database.revision().0, revision, "{case}");
@@ -999,6 +1008,133 @@ fn opens_again(sim: &Sim, revision: u64, case: &str) {
 
 fn names(sim: &Sim) -> Vec<String> {
     sim.files(Path::new(DB)).into_keys().collect()
+}
+
+#[test]
+fn only_a_refusal_for_space_says_to_free_it() {
+    let advice = "; free space or raise the file-size limit";
+    let status = "; the commit may or may not be durable";
+    let retry = "reopen, look up the identity, and retry only what is not committed";
+    let stop = "; writes stop until the database is reopened; every commit reported so far is \
+                saved in /p/db, so do not run it there again";
+    // The operation that fails, and what follows the cause and the advice.
+    for (checkpoint, op, name, code, tail) in [
+        (
+            false,
+            "open",
+            "log",
+            ErrorCode::IoError,
+            "; this transaction was not committed".into(),
+        ),
+        (
+            false,
+            "length",
+            "log",
+            ErrorCode::IoError,
+            "; this transaction was not committed".into(),
+        ),
+        (
+            false,
+            "read",
+            "log",
+            ErrorCode::IoError,
+            "; this transaction was not committed".into(),
+        ),
+        (
+            false,
+            "write",
+            "log",
+            ErrorCode::IoError,
+            format!(", then {retry}"),
+        ),
+        (
+            false,
+            "write",
+            "frontier",
+            ErrorCode::CommitUnknown,
+            status.into(),
+        ),
+        (
+            true,
+            "rename",
+            "checkpoint-",
+            ErrorCode::IoError,
+            stop.to_string(),
+        ),
+        // The removal of the checkpoint that no boot slot names any more.
+        (
+            true,
+            "remove",
+            "checkpoint-",
+            ErrorCode::IoError,
+            stop.to_string(),
+        ),
+    ] {
+        let run = |database: &Database| match checkpoint {
+            true => database.checkpoint().map(drop),
+            false => commit(database, 3).map(drop),
+        };
+        let at = {
+            let sim = committed(2);
+            let database = open(&sim).unwrap();
+            let before = sim.steps().len();
+            run(&database).unwrap();
+            step(&sim.steps()[before..], op, name)
+        };
+        for fault in [Fault::NoSpace, Fault::Fail] {
+            let case = format!("{fault:?} at {op} {name}");
+            let sim = committed(2);
+            let database = open(&sim).unwrap();
+            sim.arm(at, fault);
+            let error = run(&database).unwrap_err();
+            assert_eq!(error.code, code, "{case}: {error}");
+            if fault == Fault::NoSpace {
+                let tail = format!("{advice}{tail}");
+                assert!(error.message.ends_with(&tail), "{case}: {error}");
+            } else {
+                let tail = tail.replace(", then ", "; ");
+                let tail = format!("injected{tail}");
+                assert!(error.message.ends_with(&tail), "{case}: {error}");
+                assert!(!error.message.contains("free space"), "{case}: {error}");
+            }
+        }
+    }
+
+    // Init: every step that creates, writes, renames or syncs.
+    let steps = {
+        let sim = disk();
+        init(&sim).unwrap();
+        sim.steps()
+    };
+    let ops = [
+        "mkdir", "create", "write", "rename", "sync", "sync_dir", "save_all",
+    ];
+    // The note comes last, and only it may fail.
+    let note = self::step(&steps, "create", "settled");
+    let mut refused = HashSet::new();
+    for (at, step) in steps.iter().enumerate() {
+        if !ops.contains(&step.op) {
+            continue;
+        }
+        for fault in [Fault::NoSpace, Fault::Fail] {
+            let case = format!("init, {fault:?} at {} {}", step.op, step.name);
+            let sim = disk();
+            sim.arm(at, fault);
+            // The save of the file system is tried twice.
+            if step.op == "save_all" {
+                sim.arm(0, fault);
+            }
+            let Err(error) = init(&sim) else {
+                assert!(at >= note, "{case}");
+                continue;
+            };
+            assert_eq!(error.code, ErrorCode::IoError, "{case}: {error}");
+            let says = error.message.contains(advice);
+            assert_eq!(says, fault == Fault::NoSpace, "{case}: {error}");
+            refused.insert(step.op);
+        }
+    }
+    assert_eq!(refused, ops.into_iter().collect());
 }
 
 #[test]
@@ -1037,6 +1173,8 @@ fn full_disk_never_blocks_a_later_open() {
         sim.set_free(Some(free));
         let error = database.checkpoint().expect_err(&case);
         assert_eq!(error.code, ErrorCode::IoError, "{case}: {error}");
+        let advice = "; free space or raise the file-size limit; ";
+        assert!(error.message.contains(advice), "{case}: {error}");
         if free < length {
             // Removed before the first rename, and the store stays writable.
             assert!(!names(&sim).contains(&"tmp-checkpoint".into()), "{case}");
@@ -1140,6 +1278,261 @@ fn full_disk_never_blocks_a_later_open() {
             }
         }
     }
+
+    // A store that was saved here, whose log a full disk has no room to copy.
+    let (length, doubtful) = {
+        let sim = committed(2);
+        let database = open(&sim).unwrap();
+        let probe = sim.crash(None);
+        let twin = open(&probe).unwrap();
+        let before = probe.steps().len();
+        commit(&twin, 3).unwrap();
+        let at = step(&probe.steps()[before..], "sync", "log-00000001");
+        sim.arm(at, Fault::Fail);
+        commit(&database, 3).unwrap_err();
+        sim.disarm();
+        drop(database);
+        (log_length(&sim) as u64, sim.crash(None))
+    };
+    // Every free size that does not hold a copy of the log, with what a
+    // stopped open leaves.
+    for free in (128..length).step_by(17) {
+        for leftover in [false, true] {
+            let case = format!("{free} bytes free, leftover {leftover}");
+            let sim = doubtful.crash(None);
+            if leftover {
+                sim.put(&path("tmp-log"), &[0; 4096]);
+            }
+            sim.set_free(Some(free));
+            opens_again(&sim, 3, &case);
+            opens_again(&sim.crash(Some(Loss::TOTAL)), 3, &case);
+        }
+    }
+    // An open in place, the store dropped and the space freed: the file that it
+    // handled has no line, so the next open saves it again.
+    let saved_again = |sim: &Sim, temporary: &str, name: &str| {
+        sim.set_free(None);
+        let before = sim.steps().len();
+        open(sim).unwrap();
+        let steps = sim.steps().split_off(before);
+        step(&steps, "rename", name);
+        step(&steps, "create", temporary);
+    };
+    for committed_after in [false, true] {
+        let sim = doubtful.crash(None);
+        sim.set_free(Some(length - 8));
+        let database = open(&sim).unwrap();
+        if committed_after {
+            commit(&database, 4).unwrap();
+        }
+        drop(database);
+        saved_again(&sim, "tmp-log", "log-00000001");
+    }
+    let sim = committed(2);
+    open(&sim).unwrap().checkpoint().unwrap();
+    rewritten(&sim, |name| name.starts_with("checkpoint-"));
+    sim.set_free(Some(128));
+    open(&sim).unwrap();
+    saved_again(&sim, "tmp-checkpoint", "checkpoint-");
+
+    // The frame in place: no room at its trial write, at the cut, at the append
+    // or at their sync. A refusal names the length of the log with the frame.
+    let in_place: Vec<(usize, &str)> = {
+        let sim = doubtful.crash(None);
+        sim.set_free(Some(128));
+        open(&sim).unwrap();
+        let steps = sim.steps();
+        let changes = |s: &Step| ["write", "truncate", "sync"].contains(&s.op);
+        let found = steps.iter().enumerate();
+        let found = found.filter(|(_, s)| s.name.starts_with("log") && changes(s));
+        found.map(|(at, s)| (at, s.op)).collect()
+    };
+    let ops: Vec<&str> = in_place.iter().map(|&(_, op)| op).collect();
+    assert_eq!(ops, ["write", "truncate", "write", "sync"]);
+    // A failed append leaves the log cut: the frame was never acknowledged.
+    for (&(at, op), revision) in in_place.iter().zip([3, 3, 2, 3]) {
+        let sim = doubtful.crash(None);
+        sim.set_free(Some(128));
+        sim.arm(at, Fault::NoSpace);
+        let log = sim.read(Path::new(LOG));
+        let error = open(&sim).err().expect("no room");
+        assert!(sim.disarm().fired, "{at} {op}");
+        assert_eq!(error.code, ErrorCode::IoError, "{at} {op}: {error}");
+        let what = format!("cannot save {LOG} again: ");
+        assert!(error.message.starts_with(&what), "{at} {op}: {error}");
+        assert!(
+            error.message.contains(&bytes_needed(length)),
+            "{at} {op}: {error}"
+        );
+        if revision == 3 && op != "sync" {
+            assert_eq!(sim.read(Path::new(LOG)), log, "{at} {op}");
+        }
+        sim.set_free(None);
+        let database = open(&sim).unwrap();
+        assert_eq!(database.revision().0, revision, "{at} {op}");
+    }
+
+    // After a checkpoint and a failed commit, which leaves no note.
+    let sim = committed(2);
+    let database = open(&sim).unwrap();
+    database.checkpoint().unwrap();
+    let probe = sim.crash(None);
+    let twin = open(&probe).unwrap();
+    let before = probe.steps().len();
+    commit(&twin, 3).unwrap();
+    let at = step(&probe.steps()[before..], "sync", "log-00000001");
+    sim.arm(at, Fault::Fail);
+    commit(&database, 3).unwrap_err();
+    sim.disarm();
+    drop(database);
+    // The checkpoint is handled in place, and synced itself.
+    sim.set_free(Some(128));
+    let before = sim.steps().len();
+    opens_again(&sim, 3, "a checkpoint and a failed commit on a full disk");
+    let steps = sim.steps().split_off(before);
+    step(&steps, "sync", "checkpoint-");
+
+    // Every error that means there is no space.
+    for kind in [
+        ErrorKind::StorageFull,
+        ErrorKind::QuotaExceeded,
+        ErrorKind::FileTooLarge,
+    ] {
+        let sim = doubtful.crash(None);
+        sim.set_free(Some(128));
+        sim.refuse_with(kind);
+        opens_again(&sim, 3, &format!("{kind:?}"));
+    }
+
+    // With the line of `LOCK` the small files have no other way, and each
+    // refusal names them and the bytes. Another program wrote every other file.
+    let touched = committed(2);
+    rewritten(&touched, |name| name != "LOCK" && name != "settled");
+    let [newest, older] = slots(&touched);
+    let notices = touched.read(&path("notices")).unwrap().len();
+    let needed = bytes_needed(notices.max(128) as u64);
+    for (temporary, nth, name) in [
+        ("tmp-notices", 0, "notices"),
+        ("tmp-boot", 0, "boot-0"),
+        ("tmp-frontier", 0, older),
+        ("tmp-frontier", 1, newest),
+        ("tmp-boot", 1, "boot-1"),
+    ] {
+        let sim = touched.crash(None);
+        // The operation that creates it, counted over all operations.
+        let at = {
+            let probe = touched.crash(None);
+            open(&probe).unwrap();
+            let steps = probe.steps();
+            let found = steps.iter().enumerate();
+            let mut found = found.filter(|(_, s)| s.op == "create" && s.name == temporary);
+            found.nth(nth).unwrap_or_else(|| panic!("{steps:?}")).0
+        };
+        sim.arm(at, Fault::Full);
+        let error = open(&sim).err().expect("no room");
+        assert!(sim.disarm().fired, "{name}");
+        assert_eq!(error.code, ErrorCode::IoError, "{name}: {error}");
+        let what = format!("cannot save {DB}/{name} again: ");
+        assert!(error.message.starts_with(&what), "{name}: {error}");
+        assert!(error.message.contains(&needed), "{name}: {error}");
+        assert_eq!(error.detail("file"), Some(name), "{error}");
+    }
+
+    // Where the store was never saved, the open names what it needs.
+    let sim = disk();
+    sim.create_dir(Path::new(DB)).unwrap();
+    for (name, bytes) in doubtful.files(Path::new(DB)) {
+        sim.create(&path(&name))
+            .unwrap()
+            .write_at(&bytes, 0)
+            .unwrap();
+    }
+    sim.set_free(Some(128));
+    let error = open(&sim).err().expect("no room for a copy");
+    assert_eq!(error.code, ErrorCode::IoError, "{error}");
+    assert!(error.message.contains(&bytes_needed(length)), "{error}");
+
+    each_term_of_the_number(length, &doubtful);
+}
+
+/// The number of a refusal for want of space.
+fn bytes_needed(bytes: u64) -> String {
+    format!(
+        "until a few blocks more than {bytes} bytes can be written, then open the database again"
+    )
+}
+
+/// Another program writes the same bytes again into the files that `of` names.
+fn rewritten(sim: &Sim, of: impl Fn(&str) -> bool) {
+    for (name, bytes) in sim.files(Path::new(DB)) {
+        if of(&name) {
+            let file = sim.open(&path(&name)).unwrap();
+            file.write_at(&bytes, 0).unwrap();
+        }
+    }
+}
+
+/// The refusal of the open that finds no space when it creates `temporary`.
+fn refused_at(sim: &Sim, temporary: &str) -> Error {
+    let probe = sim.crash(None);
+    open(&probe).unwrap();
+    sim.arm(step(&probe.steps(), "create", temporary), Fault::Full);
+    let error = open(sim).err().expect("no room");
+    assert!(sim.disarm().fired);
+    error
+}
+
+/// Each term of the number alone. `doubtful` holds a log of `length` bytes.
+fn each_term_of_the_number(length: u64, doubtful: &Sim) {
+    let says = |error: Error, file: &str, bytes: u64| {
+        assert_eq!(error.code, ErrorCode::IoError, "{error}");
+        assert_eq!(error.detail("file"), Some(file), "{error}");
+        assert!(error.message.contains(&bytes_needed(bytes)), "{error}");
+    };
+    // `notices` longer than a slot, after torn tails of a store that is known.
+    let sim = committed(2);
+    for n in 3..7 {
+        commit(&open(&sim).unwrap(), n).unwrap();
+        let log = sim.read(Path::new(LOG)).unwrap();
+        sim.put(Path::new(LOG), &[&log[..], b"torn"].concat());
+        open(&sim).unwrap();
+    }
+    rewritten(&sim, |name| name == "notices");
+    let notices = sim.read(&path("notices")).unwrap().len() as u64;
+    assert!(notices > 128, "{notices}");
+    says(refused_at(&sim, "tmp-notices"), "notices", notices);
+
+    // Checkpoints larger than a slot: a store that is known handles them in
+    // place, and they are no part of the number; one that is not known needs
+    // room for them.
+    let sim = committed(2);
+    open(&sim).unwrap().checkpoint().unwrap();
+    let checkpoint = sim.read(&path("checkpoint-0000000000000002")).unwrap();
+    let checkpoint = checkpoint.len() as u64;
+    assert!(checkpoint > 128, "{checkpoint}");
+    rewritten(&sim, |name| {
+        name == "boot-1" || name.starts_with("checkpoint-")
+    });
+    says(refused_at(&sim.crash(None), "tmp-boot"), "boot-1", 128);
+    // As `chown` does: `LOCK` changes.
+    let lock = sim.open(&path("LOCK")).unwrap();
+    lock.truncate(0).unwrap();
+    sim.set_free(Some(128));
+    let error = open(&sim).err().expect("no room");
+    says(error, "checkpoint-0000000000000002", checkpoint);
+
+    // The log, also when the refusal is of another file: in a store that is not
+    // known, and beside a damaged record, where it cannot be handled in place.
+    let copy = disk();
+    copy.create_dir(Path::new(DB)).unwrap();
+    for (name, bytes) in doubtful.files(Path::new(DB)) {
+        let file = copy.create(&path(&name)).unwrap();
+        file.write_at(&bytes, 0).unwrap();
+    }
+    says(refused_at(&copy, "tmp-notices"), "notices", length);
+    let damaged = doubtful.crash(None);
+    damage(&damaged, slots(&damaged)[1]);
+    says(refused_at(&damaged, "tmp-notices"), "notices", length);
 }
 
 /// What the disk model of `every_boundary_opens_a_legal_prefix` leaves out, over
@@ -1223,12 +1616,10 @@ fn stricter_disk_keeps_a_legal_prefix() {
         goes_on(&crash.sim, crash.model.clone(), &crash.case)
     });
     let [losses, partial, full, pairs] = runs;
-    for op in OPERATIONS.into_iter().chain(["truncate"]) {
+    // Only an open on a full disk cuts a file; `settled` stops one at that cut.
+    for op in OPERATIONS {
         assert!(took.contains(&(Fault::Stop, op)), "no later stop at {op}");
-        assert!(
-            took.contains(&(Fault::Full, op)) || op == "truncate",
-            "full at {op}"
-        );
+        assert!(took.contains(&(Fault::Full, op)), "full at {op}");
     }
     for kept in [Everything, FirstHalves, SecondHalves, DataOnly, SizeOnly] {
         for op in ["sync", "sync_dir"] {
@@ -1263,27 +1654,45 @@ fn unfinished_init_with_a_left_frontier_is_not_a_database() {
     sim.disarm();
     let first = sim.crash(None);
 
-    let mut left = 0;
-    for after in 0.. {
+    // An open of it saves the older boot slot before any frontier record, so a
+    // left `tmp-frontier` needs an open before it whose directory sync failed
+    // and lost the entry of `boot-1` for good.
+    let lost = {
+        let probe = first.crash(None);
+        open(&probe).unwrap();
         let sim = first.crash(None);
-        sim.arm(after, Fault::Stop);
-        let _ = open(&sim);
-        if !sim.disarm().fired {
-            break;
-        }
-        for (loss, sim) in outcomes(&sim).chain(further(&sim)) {
-            let names = names(&sim);
-            match open(&sim) {
-                Ok(_) => assert!(names.contains(&"boot-1".into()), "{after}, {loss:?}"),
-                Err(error) => {
-                    let code = error.code;
-                    assert_eq!(code, ErrorCode::NotADatabase, "{after}, {loss:?}: {error}");
-                    left += usize::from(names.contains(&"tmp-frontier".into()));
+        sim.arm(step(&probe.steps(), "sync_dir", "db"), Fault::Fail);
+        assert!(open(&sim).is_err());
+        sim.disarm();
+        sim.crash(None)
+    };
+    let (mut frontiers, mut logs) = (0, 0);
+    for first in [first, lost] {
+        for after in 0.. {
+            let sim = first.crash(None);
+            sim.arm(after, Fault::Stop);
+            let _ = open(&sim);
+            if !sim.disarm().fired {
+                break;
+            }
+            for (loss, sim) in outcomes(&sim).chain(further(&sim)) {
+                let names = names(&sim);
+                match open(&sim) {
+                    Ok(_) => assert!(names.contains(&"boot-1".into()), "{after}, {loss:?}"),
+                    Err(error) => {
+                        assert_eq!(
+                            error.code,
+                            ErrorCode::NotADatabase,
+                            "{after}, {loss:?}: {error}"
+                        );
+                        frontiers += usize::from(names.contains(&"tmp-frontier".into()));
+                        logs += usize::from(names.contains(&"tmp-log".into()));
+                    }
                 }
             }
         }
     }
-    assert!(left > 0);
+    assert!(frontiers > 0 && logs > 0, "{frontiers}, {logs}");
 }
 
 #[test]
@@ -1346,7 +1755,8 @@ fn failed_write_of_a_replaying_open_reports_no_revision() {
     let writes = ["write", "truncate", "sync", "sync_dir", "rename"];
     let mut tried = 0;
     for (at, step) in steps.iter().enumerate() {
-        if !writes.contains(&step.op) {
+        // A failure to write the note is ignored.
+        if !writes.contains(&step.op) || step.name == "settled" {
             continue;
         }
         let case = format!("{} {} at {at}", step.op, step.name);
@@ -1380,7 +1790,7 @@ fn failed_write_of_a_replaying_open_reports_no_revision() {
         };
         for of_open in kinds {
             for (at, step) in steps.iter().enumerate() {
-                if !step.op.starts_with("sync") {
+                if !step.op.starts_with("sync") || step.name == "settled" {
                     continue;
                 }
                 let case = format!("{of_commit:?}, then {of_open:?} at {at}");
@@ -1388,7 +1798,7 @@ fn failed_write_of_a_replaying_open_reports_no_revision() {
                 sim.arm(at, Fault::Partial(of_open));
                 assert!(open(&sim).is_err(), "{case}");
                 sim.disarm();
-                let sim = sim.crash(None);
+                let sim = sim.crash(None).mounted();
                 let database = open(&sim).unwrap_or_else(|e| panic!("{case}: {e}"));
                 assert_eq!(database.revision().0, 3, "{case}");
                 drop(database);

@@ -36,7 +36,11 @@ fn spawn(args: &[&str], env: &[(&str, &str)]) -> Child {
 
 /// Runs the tool and streams `input` to it in the given pieces.
 fn run(args: &[&str], input: &[&str]) -> Output {
-    let mut child = spawn(args, &[]);
+    run_in(&[], args, input)
+}
+
+fn run_in(env: &[(&str, &str)], args: &[&str], input: &[&str]) -> Output {
+    let mut child = spawn(args, env);
     let mut stdin = child.stdin.take().unwrap();
     for piece in input {
         // A tool that stopped at an error no longer reads.
@@ -113,10 +117,44 @@ fn usage_names_the_argument_that_was_not_understood() {
         };
         assert!(err.contains(&start), "{args:?}: {err}");
     }
-    let out = run(&["compare", "--table", "t"], &[]);
-    let err = String::from_utf8(out.stderr).unwrap();
-    let start = r#""message":"PATH is missing before `--table`; expected "#;
-    assert!(err.contains(start), "{err}");
+    for (args, start) in [
+        (
+            &["compare", "--table", "t"][..],
+            "PATH is missing before `--table`; expected ",
+        ),
+        (
+            &["sql", "-c", "x"],
+            "PATH is missing before `-c`; expected ",
+        ),
+        (
+            &["doctor", "--transaction", "x"],
+            "PATH is missing before `--transaction`; expected ",
+        ),
+        (&["sql", "db", "-c"], "`-c` lacks its value; expected "),
+        (
+            &["doctor", "db", "--transaction"],
+            "`--transaction` lacks its value; expected ",
+        ),
+        (
+            &["compare", "db", "--table", "t", "--baseline", "1"],
+            r#"compare needs --candidate""#,
+        ),
+        (
+            &["compare", "db", "--table"],
+            r#"`--table` lacks its value""#,
+        ),
+        (&["compare", "db", "stray"], r#"unknown option `stray`""#),
+        (
+            &["help", "nope"],
+            r#"`nope` was not understood; run `boundsdb help` for the list""#,
+        ),
+    ] {
+        let out = run(args, &[]);
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(2), "{err}");
+        let start = format!(r#""message":"{start}"#);
+        assert!(err.contains(&start), "{args:?}: {err}");
+    }
 }
 
 #[test]
@@ -365,15 +403,129 @@ fn an_uncommitted_row_is_labelled_and_a_lost_commit_line_names_the_commit() {
     assert!(stored.ends_with(r#""rows":[["1"]]}"#), "{stored}");
 }
 
+/// Standard input commits a table, then `gone` of the directory, `""` for all of
+/// it, leaves its path and `after` follows.
+#[cfg(unix)]
+fn moved_away(temp: &Temp, gone: &str, after: &[u8]) -> Output {
+    let away = |db: &std::path::Path| {
+        std::fs::rename(db.join(gone), temp.0.join("aside")).unwrap();
+    };
+    changed_under(temp, away, after)
+}
+
+/// Standard input commits a table, `change` meets the database and `after` follows.
+#[cfg(unix)]
+fn changed_under(temp: &Temp, change: impl FnOnce(&std::path::Path), after: &[u8]) -> Output {
+    let db = temp.store();
+    let mut child = spawn(&["sql", &db], &[]);
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    input.write_all(b"CREATE TABLE t (a BIGINT);\n").unwrap();
+    let mut said = String::new();
+    while !said.contains(r#""kind":"commit""#) {
+        assert_ne!(output.read_line(&mut said).unwrap(), 0, "{said}");
+    }
+    change(std::path::Path::new(&db));
+    input.write_all(after).unwrap();
+    drop(input);
+    child.wait_with_output().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refused_statement_keeps_the_earlier_ones() {
+    // Refused before its first write: the directory is no longer at its path.
+    let out = moved_away(&Temp::new("kept"), "", b"INSERT INTO t VALUES (1);\n");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(5), "{err}");
+    for part in [
+        r#""code":"IO_ERROR""#,
+        "; this transaction was not committed\"",
+        "run again only what was not reported as committed.",
+    ] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
+    for part in ["nothing was committed", "run the command again"] {
+        assert!(!err.contains(part), "{part}: {err}");
+    }
+
+    // The prohibition is for a refused input: this refusal after a commit is none.
+    let cut = |db: &std::path::Path| {
+        let log = std::fs::OpenOptions::new()
+            .write(true)
+            .open(db.join("log-00000001"))
+            .unwrap();
+        log.set_len(log.metadata().unwrap().len() - 1).unwrap();
+    };
+    let out = changed_under(&Temp::new("short"), cut, b"INSERT INTO t VALUES (1);\n");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(5), "{err}");
+    assert!(err.contains(r#""code":"CORRUPT""#), "{err}");
+    assert!(!err.contains("do not run again"), "{err}");
+
+    // A refusal that ends the run after a commit of the same input.
+    let temp = Temp::new("twice");
+    let db = temp.store();
+    last_line(&db, "CREATE TABLE t (a BIGINT)");
+    let commit = "INSERT INTO t VALUES (1);\n";
+    let said = "; do not run again in this database what was reported as committed\"";
+    // More than a statement may hold, and no end.
+    let long = format!("SELECT '{}", "x".repeat(1 << 20));
+    let piped: &[(&str, &str)] = &[];
+    let cases = [
+        (piped, "SELEC 1;", "SYNTAX_ERROR", 2, 1),
+        (piped, &long, "LIMIT_EXCEEDED", 2, 1),
+        (piped, "BEGIN;", "TXN_STATE", 2, 1),
+        // A terminal session goes on, also to an open transaction at its end.
+        (TERMINAL, "SELEC 1;\n", "SYNTAX_ERROR", 0, 0),
+        (TERMINAL, "BEGIN;", "TXN_STATE", 0, 0),
+        (TERMINAL, "SELEC 1;\nBEGIN;", "TXN_STATE", 0, 0),
+        (TERMINAL, &long, "LIMIT_EXCEEDED", 2, 1),
+    ];
+    for (env, tail, code, exit, times) in cases {
+        for (first, times) in [(commit, times), ("", 0)] {
+            let out = run_in(env, &["sql", &db], &[first, tail]);
+            let err = String::from_utf8(out.stderr).unwrap();
+            let case = format!("{env:?} {first:?} {code}: {err:.2000}");
+            assert_eq!(out.status.code(), Some(exit), "{case}");
+            assert!(err.contains(code), "{case}");
+            assert_eq!(err.matches(said).count(), times, "{case}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_moved_database_is_looked_up_again() {
+    // Only the closing checkpoint meets the move, and no commit is refused.
+    for (name, gone) in [("away", ""), ("unlogged", "log-00000001")] {
+        let out = moved_away(&Temp::new(name), gone, b"");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{err}");
+        assert_eq!(err.lines().count(), 1, "{err}");
+        for part in [
+            r#""kind":"CHECKPOINT_FAILED""#,
+            "look up there the identity of each commit made since the move or removal began",
+            r#""action":"Follow the message if it names a step, and fix the cause before the next command.""#,
+        ] {
+            assert!(err.contains(part), "{part}: {err}");
+        }
+        for part in ["is saved in", "do not run"] {
+            assert!(!err.contains(part), "{part}: {err}");
+        }
+    }
+}
+
 #[test]
 fn input_that_is_not_utf_8_is_refused() {
     let temp = Temp::new("bytes");
     let db = temp.store();
+    last_line(&db, "CREATE TABLE t (a BIGINT)");
     // A byte that starts no character, and half a character at the end.
     for (tail, ends) in [(&b"\xff"[..], false), (b"\xc3", true)] {
         let mut child = spawn(&["sql", &db], &[]);
         let mut input = child.stdin.take().unwrap();
-        input.write_all(b"SHOW TABLES;\n").unwrap();
+        input.write_all(b"INSERT INTO t VALUES (1);\n").unwrap();
         input.write_all(tail).unwrap();
         // A wrong byte is refused while the input is still open.
         let open = (!ends).then_some(input);
@@ -390,7 +542,12 @@ fn input_that_is_not_utf_8_is_refused() {
             err.contains(r#""message":"standard input is not UTF-8""#),
             "{err}"
         );
+        // The row before the bad byte is stored, so the whole script must not run again.
+        let action = r#""action":"Correct what the message names, then run again only what was not reported as committed.""#;
+        assert!(err.contains(action), "{err}");
     }
+    let stored = last_line(&db, "SELECT a FROM t");
+    assert!(stored.ends_with(r#""rows":[["1"],["1"]]}"#), "{stored}");
 }
 
 /// The tool itself ignores the signal of the file size limit.

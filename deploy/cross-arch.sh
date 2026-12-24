@@ -173,7 +173,8 @@ exchange() {
         echo "cross-arch.sh: $name: $(label "$foreign") (>) answered the write unlike $(label "$own") (<)" >&2
         exit 1
     }
-    diff -r "$work/$name.$own.store" "$work/$name.$foreign.store" >&2 || {
+    # `settled` says where a store stands, so it is no part of the format.
+    diff -r -x settled "$work/$name.$own.store" "$work/$name.$foreign.store" >&2 || {
         echo "cross-arch.sh: $name: the files written by $(label "$foreign") differ from those written by $(label "$own")" >&2
         exit 1
     }

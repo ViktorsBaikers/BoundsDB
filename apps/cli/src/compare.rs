@@ -15,12 +15,13 @@ pub const NAMES: [&str; 4] = ["--table", "--baseline", "--candidate", "--where"]
 pub fn run(path: &Path, options: &[OsString]) -> Result<(), Error> {
     let mut found: [Option<&str>; 4] = [None; 4];
     for pair in options.chunks(2) {
-        let [name, value] = pair else {
-            let message = format!("`{}` lacks its value", pair[0].display());
+        let name = &pair[0];
+        let at = NAMES.iter().position(|known| name == known);
+        let at = at.ok_or_else(|| invalid(format!("unknown option `{}`", name.display())))?;
+        let Some(value) = pair.get(1) else {
+            let message = format!("`{}` lacks its value", name.display());
             return Err(invalid(message));
         };
-        let at = NAMES.iter().position(|known| name == known);
-        let at = at.ok_or_else(|| invalid(format!("unknown option {}", name.display())))?;
         if found[at].replace(crate::text(value)?).is_some() {
             return Err(invalid(format!("{} is given twice", NAMES[at])));
         }

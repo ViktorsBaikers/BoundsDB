@@ -10,11 +10,11 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use boundsdb::{
-    Database, DatabaseId, Error, ErrorCode, NoticeKind, Outcome, Revision, StoreLimits,
-    TransactionId, Vfs, VfsFile, limits,
+    Database, DatabaseId, Error, ErrorCode, Identity, NoticeKind, Outcome, OwnerMode, Revision,
+    StoreLimits, TransactionId, Vfs, VfsFile, limits,
 };
 use boundsdb_catalog::Change;
-use boundsdb_store::sim::{Fault, Loss, Sim};
+use boundsdb_store::sim::{Entries, Fault, Kept, Loss, Sim};
 use boundsdb_store::{Staged, StdVfs, Store};
 use boundsdb_types::{FieldId, TableId, Value};
 
@@ -204,6 +204,15 @@ impl Vfs for Stops {
     fn sync_dir(&self, path: &Path) -> io::Result<()> {
         StdVfs.sync_dir(path)
     }
+    fn open_dir(&self, path: &Path) -> io::Result<Box<dyn VfsFile>> {
+        StdVfs.open_dir(path)
+    }
+    fn place(&self, dir: &Path) -> io::Result<Identity> {
+        StdVfs.place(dir)
+    }
+    fn tick(&self) {
+        StdVfs.tick()
+    }
 }
 
 /// Set once the open is over, so that only a commit stops.
@@ -238,8 +247,17 @@ impl VfsFile for StopsFile {
     fn truncate(&self, length: u64) -> io::Result<()> {
         self.0.truncate(length)
     }
-    fn keep_owner_and_mode(&self, path: &Path) -> io::Result<()> {
-        self.0.keep_owner_and_mode(path)
+    fn owner_and_mode(&self) -> io::Result<OwnerMode> {
+        self.0.owner_and_mode()
+    }
+    fn keep_owner_and_mode(&self, of: OwnerMode) -> io::Result<()> {
+        self.0.keep_owner_and_mode(of)
+    }
+    fn identity(&self) -> io::Result<Identity> {
+        self.0.identity()
+    }
+    fn save_all(&self) -> io::Result<()> {
+        self.0.save_all()
     }
 }
 
@@ -400,6 +418,15 @@ impl Vfs for Records {
         self.0.lock().unwrap().push(path.to_owned());
         StdVfs.sync_dir(path)
     }
+    fn open_dir(&self, path: &Path) -> io::Result<Box<dyn VfsFile>> {
+        StdVfs.open_dir(path)
+    }
+    fn place(&self, dir: &Path) -> io::Result<Identity> {
+        StdVfs.place(dir)
+    }
+    fn tick(&self) {
+        StdVfs.tick()
+    }
 }
 
 /// Init of `path` syncs `parent`, the real parent of the directory it fills.
@@ -457,8 +484,8 @@ fn keeps_a_load(sim: &Sim, path: &str, database: Database) {
     assert_eq!(database.catalog().tables[0].rows, 2);
 }
 
-/// The two cases of DEC-017 are excluded: a failed sync of the parent by another
-/// program before PATH existed for init, or between its creation and init's sync.
+/// A failed save of the place stops the file system of the model until the next
+/// mount (ASM-004).
 #[test]
 fn init_syncs_parent_directory() {
     let _alone = alone();
@@ -478,6 +505,15 @@ fn init_syncs_parent_directory() {
         .iter()
         .any(|step| step.op == "sync_dir" && step.name == "db");
     assert!(saved, "{steps:?}");
+    // Before the first boot slot.
+    let step = |op: &str, name: &str| {
+        let found = steps.iter().position(|s| s.op == op && s.name == name);
+        found.unwrap_or_else(|| panic!("no {op} of {name}"))
+    };
+    assert!(
+        step("save_all", "db") < at && at < step("create", "tmp-boot"),
+        "{steps:?}"
+    );
     keeps_a_load(&sim, SIM_DB, database);
 
     for fault in [Fault::Stop, Fault::Fail] {
@@ -493,12 +529,24 @@ fn init_syncs_parent_directory() {
         if fault == Fault::Stop {
             continue;
         }
+        // Until the next mount the file system takes no metadata.
+        let error = sim_init(&sim.crash(None), "/p/other")
+            .err()
+            .expect("stopped");
+        assert_eq!(error.code, ErrorCode::IoError, "{error}");
+        // A clean one, which writes back all that was not lost.
+        let mounted = || {
+            sim.crash(Some(Loss {
+                writes: Kept::Everything,
+                names: Entries::Kept,
+            }))
+        };
         // PATH removed and made again, or another path in the same parent.
-        let again = sim.crash(None);
+        let again = mounted();
         again.remove_tree(Path::new(SIM_DB));
         let database = sim_init(&again, SIM_DB).unwrap();
         keeps_a_load(&again, SIM_DB, database);
-        let other = sim.crash(None);
+        let other = mounted();
         let database = sim_init(&other, "/p/other").unwrap();
         keeps_a_load(&other, "/p/other", database);
     }

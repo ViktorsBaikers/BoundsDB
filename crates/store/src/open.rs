@@ -1,13 +1,15 @@
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs::TryLockError;
 use std::io::{self, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 
 use boundsdb_types::{DatabaseId, Digest, Error, ErrorCode, Revision, limits};
 use boundsdb_wal::{
     FRAME_HEADER_BYTES, FRONTIER_BYTES, FrameHeader, Frontier, LOG_HEADER_BYTES, LogHeader,
-    MIN_FRAME_BYTES, classify,
+    MIN_FRAME_BYTES, classify, frame::open_frame,
 };
 
 use crate::boot::{self, BOOT_BYTES, Boot};
@@ -16,6 +18,8 @@ use crate::commit::Writer;
 use crate::judge::judge;
 use crate::notice::{self, MAX_NOTICES_BYTES};
 use crate::replay::{Mark, Replay};
+use crate::settled::{self, Lines, PLACE};
+use crate::vfs::{Guard, Held, OPEN_MOVED, keep_owner_and_mode};
 use crate::{Notice, NoticeKind, Root, Vfs, VfsFile};
 
 pub(crate) const LOCK: &str = "LOCK";
@@ -27,10 +31,11 @@ pub(crate) const REQUIRED: [&str; 6] = [LOCK, BOOT[0], BOOT[1], FRONTIER[0], FRO
 pub(crate) const TMP_BOOT: &str = "tmp-boot";
 pub(crate) const TMP_NOTICES: &str = "tmp-notices";
 pub(crate) const TMP_FRONTIER: &str = "tmp-frontier";
-const TEMPORARY: [&str; 4] = [TMP_BOOT, TMP_NOTICES, TMP_CHECKPOINT, TMP_FRONTIER];
+pub(crate) const TMP_LOG: &str = "tmp-log";
+const TEMPORARY: [&str; 5] = [TMP_BOOT, TMP_NOTICES, TMP_CHECKPOINT, TMP_FRONTIER, TMP_LOG];
 pub(crate) const HEADER_END: u64 = LOG_HEADER_BYTES as u64;
 
-pub(crate) type Lock = Box<dyn VfsFile>;
+pub(crate) type Lock = Arc<dyn VfsFile>;
 
 /// What an init or open found in the store.
 pub(crate) struct Opened {
@@ -57,10 +62,15 @@ pub(crate) fn corrupt_at(file: &str, offset: u64, what: impl Display) -> Error {
 
 pub(crate) fn take(lock: &dyn VfsFile, dir: &Path) -> Result<(), Error> {
     lock.try_lock().map_err(|error| match error {
-        TryLockError::WouldBlock => Error::new(
-            ErrorCode::DbBusy,
-            format!("{} is open in another process or handle", dir.display()),
-        ),
+        TryLockError::WouldBlock => {
+            let mut message = format!("{} is open in another process or handle", dir.display());
+            // A hard-link copy shares `LOCK`, so the holder can be at another path.
+            if lock.identity().is_ok_and(|found| found.linked) {
+                message += "; `LOCK` has a second link, so a hard-link copy of the database can \
+                            be the one that is open";
+            }
+            Error::new(ErrorCode::DbBusy, message)
+        }
         TryLockError::Error(error) => io_error(format!("lock {}", dir.display()), error),
     })
 }
@@ -138,28 +148,73 @@ pub(crate) fn header_digest(header: &[u8], database_id: DatabaseId) -> Option<Di
         .map(|(_, digest)| digest)
 }
 
-pub(crate) fn sync_dir(vfs: &dyn Vfs, dir: &Path) -> Result<(), Error> {
-    vfs.sync_dir(dir)
-        .map_err(|error| io_error(format!("sync the directory {}", dir.display()), error))
+/// Syncs one file of the store.
+pub(crate) fn sync(file: &dyn VfsFile, path: &Path) -> Result<(), Error> {
+    file.sync()
+        .map_err(|error| write_error(format!("sync {}", path.display()), error))
 }
 
-/// The `LOCK` file, held once opened, its length and the names beside it. The
-/// length is `None` without a `LOCK`, and nonzero for one that is not a file.
-type Locked = (Option<Lock>, Option<u64>, Vec<OsString>);
+pub(crate) fn sync_dir(vfs: &dyn Vfs, dir: &Path) -> Result<(), Error> {
+    vfs.sync_dir(dir)
+        .map_err(|error| write_error(format!("sync the directory {}", dir.display()), error))
+}
+
+/// Saves where the database stands: every entry of its file system and of those
+/// that `syncfs` reaches, then the entry of `dir` in `parent`, which may lie on
+/// another one.
+pub(crate) fn sync_parent(vfs: &dyn Vfs, dir: &Path, parent: &Path) -> Result<(), Error> {
+    let failed = |error| {
+        let what = format!("sync the file system of {}", dir.display());
+        let mut error = write_error(what, error);
+        error.message += "; the file system may have to be mounted again before trying again";
+        error
+    };
+    let handle = vfs
+        .open_dir(dir)
+        .map_err(|error| io_error(format!("open the directory {}", dir.display()), error))?;
+    // It can report once the old failure of another program's file.
+    handle
+        .save_all()
+        .or_else(|_| handle.save_all())
+        .map_err(failed)?;
+    match vfs.sync_dir(parent) {
+        // Some file systems have no directory sync, and a parent that cannot
+        // be read cannot be synced; the sync above has saved what it reaches.
+        Err(error)
+            if !matches!(
+                error.kind(),
+                ErrorKind::InvalidInput | ErrorKind::PermissionDenied
+            ) =>
+        {
+            let holds = format!("the directory {} that holds the database", parent.display());
+            Err(write_error(format!("sync {holds}"), error))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The `LOCK` file, held once opened, with its directory, its length and the
+/// names beside it. The length is `None` without a `LOCK`, and nonzero for one
+/// that is not a file.
+type Locked = (Option<Held>, Option<u64>, Vec<OsString>);
 
 /// `None` when `LOCK` changed under the opener: the held file is no longer the
 /// one named, or a `LOCK` that was not found is listed.
 fn lock_and_list(vfs: &dyn Vfs, dir: &Path) -> Result<Option<Locked>, Error> {
     let at_lock = |error| io_error(format!("open LOCK in {}", dir.display()), error);
-    let (lock, lock_length) = match vfs.open(&dir.join(LOCK)) {
+    let (held, lock_length) = match vfs.open(&dir.join(LOCK)) {
         Ok(lock) => {
             take(&*lock, dir)?;
+            let Some(held) = Held::new(vfs, lock.into(), dir, OPEN_MOVED)? else {
+                return Ok(None);
+            };
             // The directory may have been moved by hand since `LOCK` was opened.
-            if !lock.is_at(&dir.join(LOCK)).map_err(at_lock)? {
+            let there = held.is_there();
+            if !there.map_err(|error| Error::new(ErrorCode::IoError, error.to_string()))? {
                 return Ok(None);
             }
-            let length = lock.length().map_err(at_lock)?;
-            (Some(lock), Some(length))
+            let length = held.lock.length().map_err(at_lock)?;
+            (Some(held), Some(length))
         }
         Err(error) => match error.kind() {
             ErrorKind::NotFound | ErrorKind::NotADirectory => (None, None),
@@ -167,6 +222,8 @@ fn lock_and_list(vfs: &dyn Vfs, dir: &Path) -> Result<Option<Locked>, Error> {
             _ => return Err(at_lock(error)),
         },
     };
+    let guard = held.clone().map(|held| Guard { vfs, held });
+    let vfs = guard.as_ref().map_or(vfs, |guard| guard as &dyn Vfs);
     let names = vfs.list(dir).map_err(|error| match error.kind() {
         ErrorKind::NotFound | ErrorKind::NotADirectory => foreign(dir),
         _ => io_error(format!("list {}", dir.display()), error),
@@ -175,15 +232,13 @@ fn lock_and_list(vfs: &dyn Vfs, dir: &Path) -> Result<Option<Locked>, Error> {
     if lock_length.is_none() && names.iter().any(|name| name == LOCK) {
         return Ok(None);
     }
-    Ok(Some((lock, lock_length, names)))
+    Ok(Some((held, lock_length, names)))
 }
 
-/// Open steps 1 to 10. Every refusal comes before the first write.
-pub(crate) fn open(
-    vfs: &dyn Vfs,
-    path: &Path,
-    max_bytes: u64,
-) -> Result<(Lock, PathBuf, Opened), Error> {
+/// Open steps 1 to 10. Every refusal comes before the first write. A store that
+/// is returned survives a power loss, within the limits of the Durability
+/// section of the `boundsdb` crate.
+pub(crate) fn open(vfs: &dyn Vfs, path: &Path, max_bytes: u64) -> Result<(Held, Opened), Error> {
     let dir = vfs.resolve(path).map_err(|error| match error.kind() {
         ErrorKind::NotFound | ErrorKind::NotADirectory => foreign(path),
         _ => io_error(format!("resolve {}", path.display()), error),
@@ -193,10 +248,12 @@ pub(crate) fn open(
         None => lock_and_list(vfs, &dir)?,
         locked => locked,
     };
-    let Some((lock, lock_length, names)) = locked else {
+    let Some((held, lock_length, names)) = locked else {
         let message = format!("LOCK in {} changed while it was opened", dir.display());
         return Err(Error::new(ErrorCode::DbBusy, message));
     };
+    let guard = held.clone().map(|held| Guard { vfs, held });
+    let vfs = guard.as_ref().map_or(vfs, |guard| guard as &dyn Vfs);
     for name in BOOT {
         if let Some((bytes, _)) = probe(vfs, &dir, name, BOOT_BYTES)? {
             boot::check_format(&bytes, name)?;
@@ -205,14 +262,24 @@ pub(crate) fn open(
     let missing = REQUIRED
         .into_iter()
         .find(|required| !names.iter().any(|name| name == required));
-    match lock {
-        Some(lock) if missing.is_none() => {
+    match held {
+        Some(held) if missing.is_none() => {
             if lock_length != Some(0) {
                 return Err(corrupt(LOCK, "is not empty"));
             }
-            let (opened, repair) = verify(vfs, &dir, max_bytes)?;
-            recover(vfs, &dir, repair)?;
-            Ok((lock, dir, opened))
+            let old = settled::read(vfs, &dir);
+            // Taken before the first read of what they describe, the place last.
+            let mut stored: Vec<&str> = names
+                .iter()
+                .filter_map(|name| name.to_str())
+                .filter(|name| is_store_file(name))
+                .collect();
+            stored.push(PLACE);
+            let now = settled::now(vfs, &dir, &*held.lock, &stored);
+            let (mut opened, repair) = verify(vfs, &dir, max_bytes)?;
+            let in_place = recover(vfs, &dir, &*held.lock, &names, repair, &old, &now)?;
+            opened.writer.in_place = in_place;
+            Ok((held, opened))
         }
         _ => Err(
             judge(vfs, &dir, &names, lock_length, missing.unwrap_or(LOCK))
@@ -230,6 +297,11 @@ pub(crate) fn is_checkpoint_name(name: &str) -> bool {
     checkpoint_generation(name).is_some()
 }
 
+/// The files that a line of the note can name, beside `LOCK`.
+fn is_store_file(name: &str) -> bool {
+    REQUIRED.contains(&name) || name == NOTICES || is_checkpoint_name(name)
+}
+
 fn checkpoint_generation(name: &str) -> Option<u64> {
     let digits = name.strip_prefix(checkpoint::PREFIX)?;
     let hex = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
@@ -241,14 +313,18 @@ fn checkpoint_generation(name: &str) -> Option<u64> {
 
 /// What open steps 7 to 10 write.
 pub(crate) struct Repair {
-    /// The new `notices` file, when this open found something.
-    notices: Option<Vec<u8>>,
+    /// The `notices` file as it is to be.
+    notices: Vec<u8>,
+    /// Whether this open found something to report.
+    noticed: bool,
     /// Whether bytes follow the last accepted frame.
     tail: bool,
     /// The offset and bytes of the frame opened beyond the newest record.
     frame: Option<(u64, Vec<u8>)>,
     /// The record of the opened frame, or else the newest readable one.
     record: Frontier,
+    /// Both frontier records as read.
+    records: [Option<Frontier>; 2],
     /// Both boot slots, the newest first.
     boots: [Boot; 2],
 }
@@ -260,7 +336,85 @@ pub(crate) fn remove_if_there(vfs: &dyn Vfs, path: &Path) -> io::Result<()> {
     }
 }
 
-/// Replaces `name` with a durable copy. A leftover `temporary` is overwritten.
+/// Whether a write failed for want of space: of the disk, of a quota or of a
+/// file-size limit.
+fn no_space(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::FileTooLarge
+    )
+}
+
+/// What a refusal for want of space asks for, and nothing for another one.
+pub(crate) fn space_advice(error: &io::Error) -> &'static str {
+    match no_space(error) {
+        true => "; free space or raise the file-size limit",
+        false => "",
+    }
+}
+
+/// `io_error` with what a refusal for want of space asks for.
+pub(crate) fn write_error(what: String, error: io::Error) -> Error {
+    let advice = space_advice(&error);
+    let mut refused = io_error(what, error);
+    refused.message += advice;
+    refused
+}
+
+/// Replaces `name` by a new file that `write` fills and `check` accepts: synced,
+/// renamed over it and the directory synced. On a full disk `name` is as it was,
+/// the partial file is removed and the cause is returned.
+fn publish(
+    vfs: &dyn Vfs,
+    dir: &Path,
+    temporary: &str,
+    name: &str,
+    write: impl FnOnce(&dyn VfsFile) -> io::Result<()>,
+    check: impl FnOnce(&dyn VfsFile) -> Result<(), Error>,
+) -> Result<Option<io::Error>, Error> {
+    let from = dir.join(temporary);
+    let to = dir.join(name);
+    // Removed, not truncated: a link left here must not redirect the write.
+    let written = remove_if_there(vfs, &from)
+        .and_then(|()| vfs.create_private(&from))
+        .and_then(|file| {
+            // Before the sync, which then saves these too.
+            keep_owner_and_mode(vfs, &*file, &to)
+                // A lost `notices` file has no mode to keep: the log's will do.
+                .or_else(|error| match error.kind() {
+                    ErrorKind::NotFound | ErrorKind::InvalidData => {
+                        keep_owner_and_mode(vfs, &*file, &dir.join(LOG))
+                    }
+                    _ => Err(error),
+                })?;
+            write(&*file)?;
+            Ok(file)
+        });
+    let failed = match written {
+        Ok(file) => {
+            check(&*file)?;
+            match file.sync() {
+                Ok(()) => {
+                    drop(file);
+                    vfs.rename(&from, &to).err().map(|error| ("replace", error))
+                }
+                Err(error) => Some(("sync", error)),
+            }
+        }
+        Err(error) => Some(("replace", error)),
+    };
+    match failed {
+        None => sync_dir(vfs, dir).map(|()| None),
+        Some((_, error)) if no_space(&error) => {
+            remove_if_there(vfs, &from)
+                .map_err(|error| io_error(format!("remove {}", from.display()), error))?;
+            Ok(Some(error))
+        }
+        Some((what, error)) => Err(io_error(format!("{what} {}", to.display()), error)),
+    }
+}
+
+/// Replaces `name` with a durable copy of `bytes`.
 pub(crate) fn replace(
     vfs: &dyn Vfs,
     dir: &Path,
@@ -268,108 +422,305 @@ pub(crate) fn replace(
     name: &str,
     bytes: &[u8],
 ) -> Result<(), Error> {
-    let from = dir.join(temporary);
-    // Removed, not truncated: a link left here must not redirect the write.
-    let cleared = remove_if_there(vfs, &from);
-    let name = dir.join(name);
-    cleared
-        .and_then(|()| vfs.create_private(&from))
-        .and_then(|file| {
-            // Before the sync, which then saves these too.
-            file.keep_owner_and_mode(&name)
-                // A lost `notices` file has no mode to keep: the log's will do.
-                .or_else(|error| match error.kind() {
-                    ErrorKind::NotFound | ErrorKind::InvalidData => {
-                        file.keep_owner_and_mode(&dir.join(LOG))
-                    }
-                    _ => Err(error),
-                })?;
-            file.write_at(bytes, 0)?;
-            file.sync()
-        })
-        .and_then(|()| vfs.rename(&from, &name))
-        .map_err(|error| io_error(format!("replace {}", name.display()), error))?;
-    sync_dir(vfs, dir)
+    let write = |file: &dyn VfsFile| file.write_at(bytes, 0);
+    match publish(vfs, dir, temporary, name, write, |_| Ok(()))? {
+        None => Ok(()),
+        Some(error) => {
+            let what = format!("replace {}", dir.join(name).display());
+            Err(write_error(what, error))
+        }
+    }
 }
 
-/// Open steps 7 to 10. What this open read is written again, because a sync
-/// that failed earlier may have left it unsaved.
-fn recover(vfs: &dyn Vfs, dir: &Path, repair: Repair) -> Result<(), Error> {
+/// Writes the first `length` bytes of the file `name`, in pieces, and then
+/// `more` into `to`.
+fn copy(vfs: &dyn Vfs, path: &Path, to: &dyn VfsFile, length: u64, more: &[u8]) -> io::Result<()> {
+    let from = vfs.open(path)?;
+    let mut piece = vec![0; length.min(checkpoint::PIECE as u64) as usize];
+    let mut at = 0;
+    while at < length {
+        let size = (length - at).min(piece.len() as u64) as usize;
+        from.read_at(&mut piece[..size], at)?;
+        to.write_at(&piece[..size], at)?;
+        at += size as u64;
+    }
+    to.write_at(more, length)
+}
+
+/// A copy that reads otherwise than a moment before. Its source can be whole, so
+/// the next open judges it.
+fn changed(dir: &Path, name: &str) -> Error {
+    let message = format!(
+        "{}: changed while this open was saving it; open the database again",
+        dir.join(name).display()
+    );
+    Error::new(ErrorCode::IoError, message).with("file", name)
+}
+
+/// Reads a copy of the log frame by frame: its chain has to lead from the header
+/// to the end that `verify` found, which `record` holds. A page that was lost
+/// can be dropped between two reads.
+fn check_log(file: &dyn VfsFile, dir: &Path, record: &Frontier) -> Result<(), Error> {
+    let unread = |error| unreadable(dir, TMP_LOG, error);
+    let read = |offset, length: u64| {
+        let mut bytes = vec![0; length as usize];
+        file.read_at(&mut bytes, offset).map_err(unread)?;
+        Ok::<_, Error>(bytes)
+    };
+    let changed = || changed(dir, LOG);
+    if file.length().map_err(unread)? != record.log_end {
+        return Err(changed());
+    }
+    let mut digest =
+        header_digest(&read(0, HEADER_END)?, record.database_id).ok_or_else(changed)?;
+    let mut at = HEADER_END;
+    while at < record.log_end {
+        let left = record.log_end - at;
+        let head = read(at, left.min(FRAME_HEADER_BYTES as u64))?;
+        let length = FrameHeader::decode(&head)
+            .map(|header| header.frame_length())
+            .filter(|&length| length <= left)
+            .ok_or_else(changed)?;
+        let bytes = read(at, length)?;
+        digest = open_frame(&bytes)
+            .filter(|(header, ..)| header.previous_digest == digest)
+            .map(|(.., digest)| digest)
+            .ok_or_else(changed)?;
+        at += length;
+    }
+    if digest != record.frame_digest {
+        return Err(changed());
+    }
+    Ok(())
+}
+
+/// The sync of a file that a full disk leaves where it is.
+fn sync_in_place(vfs: &dyn Vfs, dir: &Path, name: &str) -> Result<(), Error> {
+    let path = dir.join(name);
+    let file = vfs
+        .open(&path)
+        .map_err(|error| unreadable(dir, name, error))?;
+    sync(&*file, &path)
+}
+
+/// Open steps 7 to 10 (DEC-020 rules 4 to 6). Makes durable what the note does
+/// not vouch for, in new files: after a failed sync a page can look clean though
+/// it never reached the disk, and writing it again in place does not help
+/// either. Returns whether a full disk made it handle a file in place.
+fn recover(
+    vfs: &dyn Vfs,
+    dir: &Path,
+    lock: &dyn VfsFile,
+    listed: &[OsString],
+    repair: Repair,
+    old: &Lines,
+    now: &Lines,
+) -> Result<bool, Error> {
     let Repair {
         notices,
+        noticed,
         tail,
         frame,
         record,
+        records,
         boots,
     } = repair;
-    let slot = FRONTIER[(record.sequence % 2) as usize];
-    let at = |name: &str| {
-        let what = format!("write {}", dir.join(name).display());
-        move |error| io_error(what, error)
+    let matches = |name: &str| now.get(name).is_some_and(|is| old.get(name) == Some(is));
+    let slot = (record.sequence % 2) as usize;
+    let newest = (boots[0].generation % 2) as usize;
+    let named: Vec<(String, &Boot)> = boots
+        .iter()
+        .filter(|slot| names_checkpoint(slot))
+        .map(|slot| (checkpoint::name(slot.generation), slot))
+        .collect();
+    // The place last: see `settled::now`.
+    let names: Vec<&str> = [LOCK, LOG, NOTICES]
+        .into_iter()
+        .chain(FRONTIER)
+        .chain(BOOT)
+        .chain(named.iter().map(|(name, _)| name.as_str()))
+        .chain([PLACE])
+        .collect();
+    let unused = |name: &str| {
+        TEMPORARY.contains(&name)
+            || (is_checkpoint_name(name) && !named.iter().any(|(kept, _)| kept == name))
     };
-    // No boot slot names these, and on a full disk they can hold the space
-    // that the writes below need.
-    if let Ok(names) = vfs.list(dir) {
-        for name in names.iter().filter_map(|name| name.to_str()) {
-            let above = checkpoint_generation(name).is_some_and(|g| g > boots[0].generation);
-            if name == TMP_CHECKPOINT || above {
-                let _ = vfs.remove(&dir.join(name));
+    let listed = || listed.iter().filter_map(|name| name.to_str());
+    // A leftover is removed, so it keeps a store from being settled.
+    let settled = !noticed && !tail && frame.is_none() && !listed().any(unused);
+    if settled && names.iter().all(|name| matches(name)) {
+        return Ok(false);
+    }
+    // Nothing reads these, and no boot slot names such a checkpoint. On a full
+    // disk they can hold the space that the writes below need.
+    for name in listed() {
+        let above = checkpoint_generation(name).is_some_and(|g| g > boots[0].generation);
+        if TEMPORARY.contains(&name) || above {
+            let _ = vfs.remove(&dir.join(name));
+        }
+    }
+    let mut wrote = BTreeSet::from([PLACE, FRONTIER[slot], BOOT[newest]]);
+    // Files that a full disk left where they are; they get no line.
+    let mut left = BTreeSet::new();
+    let log_copy = tail || frame.is_some() || !matches(LOG);
+    let notices_copy = noticed || !matches(NOTICES);
+    // With the line of `LOCK` the store was settled here once, and only this
+    // program has changed it since: a full disk then does not stop the open.
+    // Hard-link copies share `LOCK`, so no file written in place may have a link.
+    let alone = |name: &str| {
+        let found = vfs.open(&dir.join(name)).and_then(|file| file.identity());
+        found.is_ok_and(|found| !found.linked)
+    };
+    let checkpoint_names = named.iter().map(|(name, _)| name.as_str());
+    let known = matches(LOCK) && [LOG].into_iter().chain(checkpoint_names).all(alone);
+    // Beside a damaged record the opened frame can be acknowledged: it is neither
+    // cut nor written over itself, which would save nothing.
+    let damaged = records.iter().any(Option::is_none);
+    // The largest file that this open has to write and cannot handle in place.
+    let checkpoints = named
+        .iter()
+        .filter(|(name, _)| !known && !matches(name))
+        .map(|(_, slot)| slot.checkpoint_length);
+    let needed = checkpoints
+        .chain((log_copy && (!known || damaged)).then_some(record.log_end))
+        .chain(notices_copy.then_some(notices.len() as u64))
+        .fold(BOOT_BYTES.max(FRONTIER_BYTES) as u64, u64::max);
+    let full = |name: &str, cause: io::Error, needed: u64| {
+        let message = format!(
+            "cannot save {} again: {cause}; free space or raise the file-size limit until a few \
+             blocks more than {needed} bytes can be written, then open the database again",
+            dir.join(name).display()
+        );
+        Error::new(ErrorCode::IoError, message).with("file", name)
+    };
+    // A small file has no in-place path: the ones written last need a block too.
+    let save = |temporary: &str, name: &str, bytes: &[u8]| {
+        let write = |file: &dyn VfsFile| file.write_at(bytes, 0);
+        match publish(vfs, dir, temporary, name, write, |_| Ok(()))? {
+            None => Ok(()),
+            Some(cause) => Err(full(name, cause, needed)),
+        }
+    };
+    let mut in_place = |name: &str, cause: io::Error| {
+        if !known {
+            return Err(full(name, cause, needed));
+        }
+        left.insert(name.to_owned());
+        Ok(())
+    };
+
+    // Stored before the tail is cut, after which it could not be found again.
+    if notices_copy {
+        save(TMP_NOTICES, NOTICES, &notices)?;
+        wrote.insert(NOTICES);
+    }
+    if log_copy {
+        // Where the frame goes that was opened beyond the newest record.
+        let (accepted, bytes) = match &frame {
+            Some((at, bytes)) => (*at, &bytes[..]),
+            None => (record.log_end, &[][..]),
+        };
+        let log = dir.join(LOG);
+        let write = |file: &dyn VfsFile| copy(vfs, &log, file, accepted, bytes);
+        let check = |file: &dyn VfsFile| check_log(file, dir, &record);
+        match publish(vfs, dir, TMP_LOG, LOG, write, check)? {
+            None => {
+                wrote.insert(LOG);
+            }
+            Some(cause) => {
+                if damaged {
+                    return Err(full(LOG, cause, needed));
+                }
+                in_place(LOG, cause)?;
+                let written = vfs.open(&log).and_then(|file| {
+                    // A trial: a full disk refuses before the cut, which stays (F2).
+                    file.write_at(bytes, accepted)?;
+                    file.truncate(accepted)?;
+                    file.write_at(bytes, accepted)?;
+                    Ok(file)
+                });
+                let synced = written
+                    .map_err(|error| ("write", error))
+                    .and_then(|file| file.sync().map_err(|error| ("sync", error)));
+                synced.map_err(|(what, error)| match no_space(&error) {
+                    // The frame goes where one was, so the whole log is what needs room.
+                    true => full(LOG, error, needed.max(record.log_end)),
+                    false => io_error(format!("{what} {}", log.display()), error),
+                })?;
             }
         }
     }
-    // Stored before the tail is cut, after which it could not be found again.
-    if let Some(bytes) = notices {
-        replace(vfs, dir, TMP_NOTICES, NOTICES, &bytes)?;
-    }
-    let log = vfs.open(&dir.join(LOG)).map_err(at(LOG))?;
-    if tail {
-        log.truncate(record.log_end)
-            .and_then(|()| log.sync())
-            .map_err(at(LOG))?;
-    }
-    match frame {
-        Some((offset, bytes)) => {
-            let end = offset + bytes.len() as u64;
-            // One byte more and back, so that the length is saved again too: a
-            // failed sync can lose it like a page.
-            log.write_at(&bytes, offset)
-                .and_then(|()| log.write_at(&[0], end))
-                .and_then(|()| log.truncate(end))
-                .and_then(|()| log.sync())
-                .map_err(at(LOG))?;
-            vfs.open(&dir.join(slot))
-                .and_then(|file| {
-                    file.write_at(&record.encode(), 0)?;
-                    // A damaged slot may be longer than a record.
-                    file.truncate(FRONTIER_BYTES as u64)?;
-                    file.sync()
-                })
-                .map_err(at(slot))?;
+    for (name, slot) in &named {
+        if matches(name) {
+            continue;
         }
-        None => replace(vfs, dir, TMP_FRONTIER, slot, &record.encode())?,
+        let path = dir.join(name);
+        let write = |file: &dyn VfsFile| copy(vfs, &path, file, slot.checkpoint_length, &[]);
+        let check = |_: &dyn VfsFile| {
+            let copied = checkpoint::load(vfs, dir, TMP_CHECKPOINT, slot, None);
+            copied.map(drop).map_err(|error| match error.code {
+                ErrorCode::Corrupt => changed(dir, name),
+                _ => error,
+            })
+        };
+        match publish(vfs, dir, TMP_CHECKPOINT, name, write, check)? {
+            None => {
+                wrote.insert(name);
+            }
+            Some(cause) => {
+                in_place(name, cause)?;
+                sync_in_place(vfs, dir, name)?;
+            }
+        }
     }
-    let name = BOOT[(boots[0].generation % 2) as usize];
-    replace(vfs, dir, TMP_BOOT, name, &boots[0].encode())?;
+    // The boot slot and the frontier slot that are not written below, from what
+    // was verified.
+    let older = (BOOT[1 - newest], TMP_BOOT, Some(boots[1].encode().to_vec()));
+    let other = (
+        FRONTIER[1 - slot],
+        TMP_FRONTIER,
+        records[1 - slot].map(|record| record.encode().to_vec()),
+    );
+    for (name, temporary, bytes) in [older, other] {
+        let Some(bytes) = bytes.filter(|_| !matches(name)) else {
+            continue;
+        };
+        save(temporary, name, &bytes)?;
+        wrote.insert(name);
+    }
+    save(TMP_FRONTIER, FRONTIER[slot], &record.encode())?;
+    if !matches(PLACE) {
+        // Only the root directory has no parent, and it is its own.
+        sync_parent(vfs, dir, dir.parent().unwrap_or(dir))?;
+    }
+    // Its directory sync also shows that the file system still takes metadata
+    // (ASM-004), which the sync of the place alone can report although it lost.
+    save(TMP_BOOT, BOOT[newest], &boots[0].encode())?;
 
     // Only now is it sure which checkpoints the boot slots name.
-    let named: Vec<String> = boots
-        .iter()
-        .filter(|slot| names_checkpoint(slot))
-        .map(|slot| checkpoint::name(slot.generation))
-        .collect();
-    let names = vfs
+    let found = vfs
         .list(dir)
         .map_err(|error| io_error(format!("list {}", dir.display()), error))?;
-    for name in names.iter().filter_map(|name| name.to_str()) {
-        let left = TEMPORARY.contains(&name)
-            || (is_checkpoint_name(name) && !named.iter().any(|kept| kept == name));
-        if left {
+    for name in found.iter().filter_map(|name| name.to_str()) {
+        if unused(name) {
             let path = dir.join(name);
             remove_if_there(vfs, &path)
                 .map_err(|error| io_error(format!("remove {}", path.display()), error))?;
         }
     }
-    Ok(())
+    let kept: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|&name| matches(name) && !wrote.contains(name) && !left.contains(name))
+        .collect();
+    let renew: Vec<&str> = names
+        .into_iter()
+        .filter(|&name| !kept.contains(&name) && !left.contains(name))
+        .collect();
+    let retain = |name: &str| kept.contains(&name);
+    // Without the note the next open only does more.
+    let _ = settled::write(vfs, dir, Some(lock), &renew, retain, true);
+    Ok(!left.is_empty())
 }
 
 /// Open steps 2 to 6. No file is changed.
@@ -449,7 +800,8 @@ pub(crate) fn verify(vfs: &dyn Vfs, dir: &Path, max_bytes: u64) -> Result<(Opene
     let mut loaded = None;
     for slot in boots.iter().filter(|slot| names_checkpoint(slot)) {
         let max = loaded.is_none().then_some(max_bytes);
-        let (at, state) = checkpoint::load(vfs, dir, slot, max)?;
+        let name = checkpoint::name(slot.generation);
+        let (at, state) = checkpoint::load(vfs, dir, &name, slot, max)?;
         match state {
             Some((root, identities)) => loaded = Some((at, root, identities)),
             None => wanted.push(at),
@@ -537,8 +889,7 @@ pub(crate) fn verify(vfs: &dyn Vfs, dir: &Path, max_bytes: u64) -> Result<(Opene
     let newest = stored[stored.len().saturating_sub(3)..].to_vec();
     stored.extend(found.iter().filter(|notice| !newest.contains(notice)));
     stored.drain(..stored.len().saturating_sub(notice::MAX_NOTICES));
-    // Written even when nothing was added, so that an unsaved one is saved.
-    let notices = (!found.is_empty()).then(|| notice::encode(database_id, &stored));
+    let notices = notice::encode(database_id, &stored);
 
     let writer = Writer {
         log_end: record.log_end,
@@ -553,6 +904,18 @@ pub(crate) fn verify(vfs: &dyn Vfs, dir: &Path, max_bytes: u64) -> Result<(Opene
         identities,
         read_only: false,
         uncertain: None,
+        wrote: BTreeSet::new(),
+        in_place: false,
+        cut_back: false,
+    };
+    let repair = Repair {
+        notices,
+        noticed: !found.is_empty(),
+        tail,
+        frame,
+        record,
+        records,
+        boots,
     };
     let opened = Opened {
         database_id,
@@ -561,25 +924,19 @@ pub(crate) fn verify(vfs: &dyn Vfs, dir: &Path, max_bytes: u64) -> Result<(Opene
         found,
         stored,
     };
-    let repair = Repair {
-        notices,
-        tail,
-        frame,
-        record,
-        boots,
-    };
     Ok((opened, repair))
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::StdVfs;
     use crate::init::{LOCK_WAIT, init};
+    use crate::{Identity, OwnerMode, StdVfs};
     use std::time::{Duration, Instant};
 
     type Hook = Box<dyn FnOnce() + Send>;
@@ -612,8 +969,9 @@ mod tests {
         /// Another process creates `LOCK` just before init does.
         raced_lock: bool,
         identity_fails: bool,
-        /// A directory whose sync fails.
+        /// A directory whose sync fails, with `unsynced_as` if set.
         unsynced: PathBuf,
+        unsynced_as: Option<ErrorKind>,
         /// Runs after the first listing.
         after_list: Mutex<Option<Hook>>,
         directory_renames: AtomicUsize,
@@ -628,12 +986,14 @@ mod tests {
     }
 
     struct Contested {
-        file: Lock,
+        file: Box<dyn VfsFile>,
         busy: AtomicUsize,
         moved: Arc<AtomicUsize>,
         fails: bool,
         on_lock: Mutex<Option<Hook>>,
         identity_fails: bool,
+        /// Of a directory: its sync fails, with this kind if set.
+        unsynced: Option<Option<ErrorKind>>,
         #[cfg(unix)]
         chown: Option<(fs::File, crate::vfs::Chown)>,
     }
@@ -679,12 +1039,24 @@ mod tests {
             self.file.write_at(data, offset)
         }
         fn sync(&self) -> io::Result<()> {
-            self.file.sync()
+            match self.unsynced {
+                Some(kind) => Err(unsynced(kind)),
+                None => self.file.sync(),
+            }
         }
         fn truncate(&self, length: u64) -> io::Result<()> {
             self.file.truncate(length)
         }
-        fn keep_owner_and_mode(&self, of: &Path) -> io::Result<()> {
+        fn identity(&self) -> io::Result<Identity> {
+            self.file.identity()
+        }
+        fn save_all(&self) -> io::Result<()> {
+            self.file.save_all()
+        }
+        fn owner_and_mode(&self) -> io::Result<OwnerMode> {
+            self.file.owner_and_mode()
+        }
+        fn keep_owner_and_mode(&self, of: OwnerMode) -> io::Result<()> {
             #[cfg(unix)]
             if let Some((file, chown)) = &self.chown {
                 use std::os::unix::fs::MetadataExt;
@@ -696,7 +1068,7 @@ mod tests {
     }
 
     impl Faults {
-        fn contested(&self, file: Lock, on_lock: Option<Hook>) -> Box<Contested> {
+        fn contested(&self, file: Box<dyn VfsFile>, on_lock: Option<Hook>) -> Box<Contested> {
             Box::new(Contested {
                 file,
                 busy: self.busy.into(),
@@ -704,6 +1076,7 @@ mod tests {
                 fails: self.lock_fails,
                 on_lock: Mutex::new(on_lock),
                 identity_fails: self.identity_fails,
+                unsynced: None,
                 #[cfg(unix)]
                 chown: None,
             })
@@ -751,8 +1124,8 @@ mod tests {
             }
             if let Some(keep) = self.appearing.lock().unwrap().take() {
                 let dir = path.parent().unwrap();
-                let (lock, ..) = init(&StdVfs, dir, ID, LOCK_WAIT).unwrap();
-                *self.held.lock().unwrap() = keep.then_some(lock);
+                let (held, _) = init(&StdVfs, dir, ID, LOCK_WAIT).unwrap();
+                *self.held.lock().unwrap() = keep.then_some(held.lock);
                 return Err(ErrorKind::NotFound.into());
             }
             if self.hidden.contains(&self.lock_opens.fetch_add(1, SeqCst)) {
@@ -791,15 +1164,34 @@ mod tests {
         }
         fn sync_dir(&self, path: &Path) -> io::Result<()> {
             if path == self.unsynced {
-                return Err(io::Error::other("injected"));
+                return Err(unsynced(self.unsynced_as));
             }
             StdVfs.sync_dir(path)
+        }
+        fn open_dir(&self, path: &Path) -> io::Result<Box<dyn VfsFile>> {
+            let directory = StdVfs.open_dir(path)?;
+            if path != self.unsynced {
+                return Ok(directory);
+            }
+            let mut found = self.contested(directory, None);
+            found.unsynced = Some(self.unsynced_as);
+            Ok(found)
+        }
+        fn place(&self, dir: &Path) -> io::Result<Identity> {
+            StdVfs.place(dir)
+        }
+        fn tick(&self) {
+            StdVfs.tick()
         }
     }
 
     const ID: DatabaseId = DatabaseId([1; 16]);
 
-    fn open(vfs: &dyn Vfs, path: &Path) -> Result<(Lock, PathBuf, Opened), Error> {
+    fn unsynced(kind: Option<ErrorKind>) -> io::Error {
+        kind.map_or_else(|| io::Error::other("injected"), Into::into)
+    }
+
+    fn open(vfs: &dyn Vfs, path: &Path) -> Result<(Held, Opened), Error> {
         super::open(vfs, path, limits::MAX_STORE_BYTES)
     }
 
@@ -871,6 +1263,58 @@ mod tests {
             let next = "otherwise use a path outside this directory that does not exist yet";
             assert!(error.message.ends_with(next), "{error}");
             open(&StdVfs, &store).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_parent_without_directory_sync_holds_a_store() {
+        let temp = Temp::new("einval");
+        let failing = |unsynced: &Path, kind| Faults {
+            unsynced: unsynced.into(),
+            unsynced_as: kind,
+            ..Faults::default()
+        };
+        // Without its note, an open saves the place again.
+        let forget = |dir: &Path| fs::remove_file(dir.join("settled")).unwrap();
+
+        // A parent without directory sync, or one that cannot be read.
+        for (name, kind) in [
+            ("einval", ErrorKind::InvalidInput),
+            ("denied", ErrorKind::PermissionDenied),
+        ] {
+            let dir = temp.0.join(name);
+            let accepted = failing(&temp.0, Some(kind));
+            init(&accepted, &dir, ID, LOCK_WAIT).unwrap();
+            open(&accepted, &dir).unwrap();
+        }
+
+        let holds = format!("the directory {} that holds the database", temp.0.display());
+        let said = |result: Error| {
+            assert_eq!(result.code, ErrorCode::IoError, "{result}");
+            let start = format!("cannot sync {holds}");
+            assert!(result.message.starts_with(&start), "{result}");
+            result.message
+        };
+        let other = failing(&temp.0, None);
+        let dir = temp.0.join("einval");
+        forget(&dir);
+        let message = said(refused(open(&other, &dir)));
+        assert!(!message.contains("copy it again"), "{message}");
+        let path = temp.0.join("other");
+        let message = said(refused(init(&other, &path, ID, LOCK_WAIT)));
+        let next = "; init did not finish; run it again with a path that does not exist yet";
+        assert!(message.ends_with(next), "{message}");
+        assert!(!message.contains("doctor"), "{message}");
+
+        // The database directory itself has to sync.
+        let own = temp.0.join("own");
+        let einval = Some(ErrorKind::InvalidInput);
+        // The failed open above wrote no note.
+        for error in [
+            refused(open(&failing(&dir, einval), &dir)),
+            refused(init(&failing(&own, einval), &own, ID, LOCK_WAIT)),
+        ] {
+            assert_eq!(error.code, ErrorCode::IoError, "{error}");
         }
     }
 
@@ -1012,8 +1456,8 @@ mod tests {
         let (handle, path, away) = (second.clone(), dir.clone(), temp.0.join("away"));
         let on_lock: Hook = Box::new(move || {
             fs::rename(&path, away).unwrap();
-            let (lock, ..) = init(&StdVfs, &path, ID, LOCK_WAIT).unwrap();
-            *handle.lock().unwrap() = Some(lock);
+            let (held, _) = init(&StdVfs, &path, ID, LOCK_WAIT).unwrap();
+            *handle.lock().unwrap() = Some(held.lock);
         });
         let opener = Faults {
             on_lock: Mutex::new(Some(on_lock)),
@@ -1203,24 +1647,9 @@ mod tests {
             let slot = |name: &OsString| name.to_string_lossy().contains("boot");
             assert!(!names.iter().any(slot), "{names:?}");
             assert!(names.iter().any(|name| name == LOCK), "{names:?}");
-            let quoted = if cfg!(windows) {
-                format!("\"{}\"", dir.display())
-            } else {
-                format!("'{}'", dir.display())
-            };
-            let next = format!("init did not finish, run `boundsdb doctor {quoted}` next");
-            assert!(error.message.ends_with(&next), "{error}");
-            let advice = "a path that does not exist yet";
-            assert!(error.message.contains(advice), "{error}");
-        }
-        // The message names the parent, so its `doctor` step must say which directory.
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            let odd = temp.0.join(std::ffi::OsStr::from_bytes(b"odd\xff"));
-            let error = refused(init(&unsynced, &odd, ID, LOCK_WAIT));
-            let next = "run `boundsdb doctor` on the directory given to init next";
+            let next = "; init did not finish; run it again with a path that does not exist yet";
             assert!(error.message.ends_with(next), "{error}");
+            assert!(!error.message.contains("doctor"), "{error}");
         }
 
         // The second open of the slot is the one that judges what init left.
@@ -1283,21 +1712,24 @@ mod tests {
         let kept =
             |found: [(u32, u32, u32, u64); 4]| found.map(|(mode, uid, gid, _)| (mode, uid, gid));
         assert_eq!(kept(after), kept(before));
-        // One boot slot and one frontier slot were replaced.
+        // No note vouches for a slot yet, so all four were replaced.
         let replaced = before.iter().zip(&after).filter(|(a, b)| a.3 != b.3);
-        assert_eq!(replaced.count(), 2);
+        assert_eq!(replaced.count(), 4);
 
         // A refused owner: the group, set on its own, is still kept.
         let unowned = chown(|file, uid, gid| match gid {
             None => Err(ErrorKind::PermissionDenied.into()),
             Some(_) => std::os::unix::fs::fchown(file, uid, gid),
         });
+        // Without its note, the open replaces every file.
+        fs::remove_file(dir.join("settled")).unwrap();
         open(&unowned, &dir).unwrap();
         assert_eq!(kept(files()), kept(before));
-        // The temporary file of a slot is never open to group and others.
+        // A temporary file is never open to group and others.
         let found = std::mem::take(&mut *FOUND.lock().unwrap());
         let private = found.iter().all(|mode| mode & 0o077 == 0);
-        assert!(found.len() == 3 && private, "{found:?}");
+        // The refused slot, then the log, `notices`, four slots and the note.
+        assert!(found.len() == 8 && private, "{found:?}");
 
         // The group cannot be set, refused or unmapped in a container (EINVAL): the open
         // succeeds, and a group that differs gets no more than others do.
@@ -1323,9 +1755,9 @@ mod tests {
                 open(faults, &dir).unwrap();
                 let replaced = last.iter().zip(files()).filter(|(a, b)| a.3 != b.3);
                 let modes: Vec<u32> = replaced.map(|(_, new)| new.0).collect();
-                assert_eq!(modes, [mode; 2]);
-                // Owner and group of both replaced slots, each on its own.
-                assert_eq!(CALLS.swap(0, SeqCst), 4);
+                assert_eq!(modes, [mode; 4]);
+                // Owner and group of the four replaced slots, each on its own.
+                assert_eq!(CALLS.swap(0, SeqCst), 8);
             }
         }
 
@@ -1351,9 +1783,14 @@ mod tests {
                 .unwrap();
             (path, file)
         };
+        let of = |path: &Path| {
+            let found = fs::metadata(path).unwrap();
+            let (uid, gid, mode) = (found.uid(), found.gid(), found.mode());
+            OwnerMode { uid, gid, mode }
+        };
         let ((own, _), (_, file)) = (make("own", 0o620), make("mine", 0o600));
         // The owner comes last, when the mode is already complete; 0620 is cut before that.
-        crate::vfs::keep_owner_and_mode_with(&file, &own, record).unwrap();
+        crate::vfs::keep_owner_and_mode_with(&file, of(&own), record).unwrap();
         let last = std::mem::take(&mut *SEEN.lock().unwrap()).pop();
         assert_eq!(last.unwrap().2 & 0o7777, 0o620);
 
@@ -1361,7 +1798,7 @@ mod tests {
         let (old, mine) = (fs::metadata(theirs).unwrap(), file.metadata().unwrap());
         // A group that cannot be kept gets what others get. This needs another group than
         // ours at `theirs`; with the same one nothing is cut.
-        crate::vfs::keep_owner_and_mode_with(&file, theirs, |_, _, _| {
+        crate::vfs::keep_owner_and_mode_with(&file, of(theirs), |_, _, _| {
             Err(ErrorKind::PermissionDenied.into())
         })
         .unwrap();
@@ -1371,11 +1808,31 @@ mod tests {
             eprintln!("skipped: this user owns {}", theirs.display());
             return;
         }
-        crate::vfs::keep_owner_and_mode_with(&file, theirs, record).unwrap();
+        crate::vfs::keep_owner_and_mode_with(&file, of(theirs), record).unwrap();
         let seen = SEEN.lock().unwrap();
         let ids: Vec<_> = seen.iter().map(|&(uid, gid, _)| (uid, gid)).collect();
         let gid = (old.gid() != mine.gid()).then_some(old.gid());
         assert_eq!(ids, [(None, gid), (Some(old.uid()), None)]);
+    }
+
+    #[test]
+    fn a_note_that_appears_while_init_runs_is_not_replaced() {
+        let temp = Temp::new("noted");
+        let dir = temp.0.join("db");
+        let file = dir.join("settled");
+        let path = file.clone();
+        let appear: Hook = Box::new(move || fs::write(path, "keep").unwrap());
+        // After the rename of `boot-1`, the last one of init.
+        let vfs = Faults {
+            after_rename: Mutex::new(Some((3, appear))),
+            ..Faults::default()
+        };
+        let limits = crate::StoreLimits::default();
+        let error = refused(crate::Store::init(Arc::new(vfs), &dir, limits, ID));
+        assert_eq!(error.code, ErrorCode::NotEmpty, "{error}");
+        let name = file.display().to_string();
+        assert!(error.message.contains(&name), "{error}");
+        assert_eq!(fs::read(&file).unwrap(), b"keep");
     }
 
     #[test]
@@ -1449,6 +1906,9 @@ mod tests {
         for slots in [0, 1] {
             let left = refused(open(&StdVfs, &cut(slots)));
             assert_eq!(left.code, ErrorCode::NotADatabase, "{left}");
+            let with_note = cut(slots);
+            fs::write(with_note.join("settled"), "").unwrap();
+            is_corrupt(&with_note, "a note");
 
             for wrong in checkpoints {
                 let name = if slots == 0 { "tmp-boot" } else { BOOT[0] };
@@ -1476,6 +1936,7 @@ mod tests {
                 assert_eq!(left.code, ErrorCode::NotADatabase, "{left}");
             }
             denies(slots, &[(LOG, &longer(&header(ID)))]);
+            denies(slots, &[(TMP_LOG, &longer(&header(ID)))]);
             let files = [
                 LOG,
                 FRONTIER[0],
@@ -1484,6 +1945,7 @@ mod tests {
                 "tmp-notices",
                 "tmp-boot",
                 TMP_FRONTIER,
+                TMP_LOG,
             ];
             for name in files {
                 let dir = cut(slots);

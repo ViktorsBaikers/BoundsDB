@@ -12,10 +12,11 @@ use crate::boot::{BOOT_BYTES, Boot};
 use crate::checkpoint::TMP_CHECKPOINT;
 use crate::notice::{self, MAX_NOTICES_BYTES};
 use crate::open::{
-    BOOT, FRONTIER, HEADER_END, LOCK, LOG, NOTICES, REQUIRED, TMP_BOOT, TMP_FRONTIER, TMP_NOTICES,
-    boot_slot, corrupt, foreign, frontier_record, header_digest, is_checkpoint_name,
+    BOOT, FRONTIER, HEADER_END, LOCK, LOG, NOTICES, REQUIRED, TMP_BOOT, TMP_FRONTIER, TMP_LOG,
+    TMP_NOTICES, boot_slot, corrupt, foreign, frontier_record, header_digest, is_checkpoint_name,
     names_checkpoint, probe,
 };
+use crate::settled::SETTLED;
 
 /// Judges a directory in which a required file is missing.
 pub(crate) fn judge(
@@ -70,7 +71,8 @@ pub(crate) fn judge(
 }
 
 /// Case (b) of the missing-file rule: every file beside the empty `LOCK` is one
-/// that init creates, with content that init can leave.
+/// that init, or an open of what it left, creates, with content that it can have
+/// then.
 fn init_can_leave(vfs: &dyn Vfs, dir: &Path, names: &[Option<&str>]) -> Result<bool, Error> {
     let has = |wanted: &str| names.contains(&Some(wanted));
     let others = [
@@ -81,6 +83,7 @@ fn init_can_leave(vfs: &dyn Vfs, dir: &Path, names: &[Option<&str>]) -> Result<b
         TMP_NOTICES,
         TMP_BOOT,
         TMP_FRONTIER,
+        TMP_LOG,
     ];
     let created = |name| name == LOCK || BOOT.contains(&name) || others.contains(&name);
     if !names.iter().all(|name| name.is_some_and(created)) {
@@ -104,7 +107,7 @@ fn init_can_leave(vfs: &dyn Vfs, dir: &Path, names: &[Option<&str>]) -> Result<b
             notice::decode(&bytes, database_id.or_else(own)?)
         };
         let left = match name {
-            LOG => length <= HEADER_END,
+            LOG | TMP_LOG => length <= HEADER_END,
             NOTICES => notices().is_some_and(|records| records.is_empty()),
             TMP_NOTICES => notices().is_none_or(|records| records.is_empty()),
             TMP_BOOT => Boot::decode(&bytes)
@@ -153,7 +156,7 @@ fn is_store_name(name: &str) -> bool {
     REQUIRED.contains(&name)
         || matches!(
             name,
-            NOTICES | TMP_BOOT | TMP_NOTICES | TMP_CHECKPOINT | TMP_FRONTIER
+            NOTICES | SETTLED | TMP_BOOT | TMP_NOTICES | TMP_CHECKPOINT | TMP_FRONTIER | TMP_LOG
         )
         || is_checkpoint_name(name)
 }

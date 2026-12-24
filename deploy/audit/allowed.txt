@@ -29,6 +29,7 @@ boundsdb-wal crates/wal
 foreign apps/cli/src/interrupt.rs signal
 foreign apps/cli/src/interrupt.rs _exit
 foreign apps/cli/src/interrupt.rs stop
+foreign crates/store/src/syncfs.rs syncfs
 
 # `path file`: a file outside the database directory that the journey may name.
 path /proc/self/maps

@@ -391,10 +391,11 @@ fn unreadable(data_type: DataType) -> Error {
     Error::new(ErrorCode::TypeMismatch, message)
 }
 
-fn rounding(data_type: DataType) -> Error {
-    // TIMESTAMP has one scale, so only a number has a larger one to go to.
+fn rounding(data_type: DataType, digits: usize) -> Error {
+    // TIMESTAMP has one scale, and no DECIMAL takes more than 38 digits.
     let help = match data_type {
         DataType::Timestamp => "",
+        _ if digits > usize::from(MAX_DECIMAL_DIGITS) => "",
         _ => "; a DECIMAL with a larger scale holds them",
     };
     let message = format!(
@@ -431,7 +432,8 @@ fn number_text(text: &str, data_type: DataType) -> Result<Value, Error> {
         .ok_or_else(|| unreadable(data_type))?;
     let scale = usize::from(data_type.scale());
     if fraction.len() > scale {
-        return Err(rounding(data_type));
+        let digits = whole.trim_start_matches('0').len() + fraction.len();
+        return Err(rounding(data_type, digits));
     }
     let mut number: i128 = 0;
     let padding = std::iter::repeat_n(b'0', scale - fraction.len());
@@ -502,7 +504,7 @@ fn timestamp_text(text: &str) -> Result<Value, Error> {
         return Err(unreadable(data_type));
     }
     if fraction.len() > 6 {
-        return Err(rounding(data_type));
+        return Err(rounding(data_type, fraction.len()));
     }
     if year == 0 {
         return Err(outside(data_type));
@@ -668,6 +670,32 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rounding_refusal_advises_only_what_can_help() {
+        let decimal = DataType::Decimal {
+            precision: 38,
+            scale: 0,
+        };
+        let larger = "; a DECIMAL with a larger scale holds them";
+        for (text, data_type, help) in [
+            ("1.5".to_owned(), decimal, larger),
+            (format!("0.{}", "1".repeat(38)), decimal, larger),
+            (format!("1.{}", "1".repeat(38)), decimal, ""),
+            (format!("0.{}", "1".repeat(39)), decimal, ""),
+            (
+                "2024-01-01 00:00:00.1234567".to_owned(),
+                DataType::Timestamp,
+                "",
+            ),
+        ] {
+            let error = Value::Text(text).cast(data_type).unwrap_err();
+            let message = format!(
+                "the text has more fraction digits than {data_type} holds, and no value is rounded{help}"
+            );
+            assert_eq!(error.message, message);
+        }
+    }
 
     #[test]
     fn canonical_text_and_stored_round_trip() {

@@ -47,11 +47,8 @@ struct Script<'a> {
     /// The rows written so far in the open `BEGIN`.
     written: Option<u64>,
     last: u64,
-}
-
-fn stop(error: &Error, statement: Option<u64>) -> ExitCode {
-    crate::print_error(error, statement);
-    ExitCode::from(error.code.exit())
+    /// The revision that the input began at.
+    began: Revision,
 }
 
 /// Moves a span from the statement to the whole input.
@@ -128,6 +125,23 @@ impl Display for RowsLine<'_> {
 }
 
 impl Script<'_> {
+    /// Prints a refusal. One that ends the run after a commit of this input says not
+    /// to run that again, because its action may ask to correct or split the input.
+    fn stop(&self, mut error: Error, statement: Option<u64>, ends: bool) -> ExitCode {
+        let exit = error.code.exit();
+        if ends
+            && exit == 2
+            && self.database.revision() > self.began
+            && !error
+                .action()
+                .contains("run again only what was not reported as committed")
+        {
+            error.message += "; do not run again in this database what was reported as committed";
+        }
+        crate::print_error(&error, statement);
+        ExitCode::from(exit)
+    }
+
     fn statement(&mut self, piece: &Piece) -> Result<(), Failure> {
         let number = piece.number;
         if self.refused {
@@ -225,12 +239,13 @@ impl Script<'_> {
             let piece = match self.splitter.next() {
                 Ok(Some(piece)) => piece,
                 Ok(None) => return Ok(()),
-                Err(error) => return Err(stop(&error, Some(self.last + 1))),
+                Err(error) => return Err(self.stop(error, Some(self.last + 1), true)),
             };
             self.last = piece.number;
             if let Err(Failure { error, output }) = self.statement(&piece) {
-                let code = stop(&rebase(error, &piece), Some(piece.number));
-                if output || !self.terminal {
+                let ends = output || !self.terminal;
+                let code = self.stop(rebase(error, &piece), Some(piece.number), ends);
+                if ends {
                     return Err(code);
                 }
                 // Anywhere in the text: a pasted BEGIN can be merged into what
@@ -241,11 +256,7 @@ impl Script<'_> {
     }
 
     fn standard_input(&mut self) -> Result<(), ExitCode> {
-        let failed = |code, message: String| stop(&Error::new(code, message), None);
-        let not_text = || {
-            let message = "standard input is not UTF-8".to_string();
-            failed(ErrorCode::InvalidArgument, message)
-        };
+        let not_text = || Error::new(ErrorCode::InvalidArgument, "standard input is not UTF-8");
         let mut input = std::io::stdin().lock();
         // Bytes of a character that is not complete yet.
         let mut held = Vec::new();
@@ -257,7 +268,8 @@ impl Script<'_> {
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) => {
                     let message = format!("cannot read standard input: {error}");
-                    return Err(failed(ErrorCode::IoError, message));
+                    let error = Error::new(ErrorCode::IoError, message);
+                    return Err(self.stop(error, None, true));
                 }
             };
             held.extend_from_slice(&chunk[..length]);
@@ -270,12 +282,12 @@ impl Script<'_> {
             held.drain(..valid);
             self.drain()?;
             if invalid {
-                return Err(not_text());
+                return Err(self.stop(not_text(), None, true));
             }
         }
         match held.is_empty() {
             true => Ok(()),
-            false => Err(not_text()),
+            false => Err(self.stop(not_text(), None, true)),
         }
     }
 
@@ -293,7 +305,8 @@ impl Script<'_> {
         self.drain()?;
         if self.session.rollback().is_ok() {
             let message = "the input ended inside a transaction, which was rolled back";
-            let code = stop(&Error::new(ErrorCode::TxnState, message), None);
+            let error = Error::new(ErrorCode::TxnState, message);
+            let code = self.stop(error, None, !self.terminal);
             if !self.terminal {
                 return Err(code);
             }
@@ -315,15 +328,18 @@ pub fn run(path: &Path, command: Option<&str>) -> Result<ExitCode, Error> {
         refused: false,
         written: None,
         last: 0,
+        began: database.revision(),
     };
     // After an error the database is dropped, which writes no checkpoint.
     if let Err(code) = script.run(command) {
         return Ok(code);
     }
-    // The data is durable already, so a failed checkpoint only slows the next open.
+    // The message says whether the reported commits are saved in the directory; none is refused.
     if let Err(error) = database.close() {
         let kind = "CHECKPOINT_FAILED";
-        crate::warn(&error.message, error.action(), kind, Vec::new());
+        let action = "Follow the message if it names a step, and fix the cause before the next \
+                      command.";
+        crate::warn(&error.message, action, kind, Vec::new());
     }
     Ok(ExitCode::SUCCESS)
 }
